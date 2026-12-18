@@ -32,3 +32,5 @@ export type Route =
 
 export const FOURSS_PRODUCT_ID = "fourss";
 export const FOURSS_INSTANCE_ID = "fourss-default";
+export const TICKET_RUNNER_PRODUCT_ID = "ticket-runner";
+export const TICKET_RUNNER_INSTANCE_ID = "ticket-runner-default";

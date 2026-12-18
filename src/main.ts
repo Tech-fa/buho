@@ -9,6 +9,7 @@ import {
   watchForAppUpdate,
   watchForNewerRelease,
 } from "./setup/deploy";
+import { mountTicketRunner, refreshTicketRunner } from "./setup/ticket-runner";
 import { bootWorkspace } from "./workspace/workspace";
 import "./styles.css";
 
@@ -18,12 +19,14 @@ bootChrome();
 bootHome();
 bootWorkspace();
 mountDeploy();
+mountTicketRunner();
 
 async function boot(): Promise<void> {
   let last = "This window is still opening.";
   for (let attempt = 0; attempt < 20; attempt += 1) {
     try {
       await refreshDeployment();
+      await refreshTicketRunner();
       await refreshCatalog();
       window.setInterval(() => {
         if (deploymentIsRunning()) {

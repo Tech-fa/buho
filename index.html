@@ -278,6 +278,176 @@
       </section>
     </main>
       </div>
+      <div id="view-ticket-runner" class="view" hidden>
+    <main class="setup">
+      <header>
+        <p class="eyebrow">Setup</p>
+        <h1>Ticket runner</h1>
+        <p>A ticket board that hands work to your team's coding agents. It runs on a new DigitalOcean computer we create, or on a computer you already have. Every key and password stays on this computer.</p>
+      </header>
+
+      <section class="panel resource">
+        <div class="resource-head">
+          <h2>Where should it run?</h2>
+          <p id="tr-host-state" class="hint"></p>
+        </div>
+        <div class="actions" role="radiogroup" aria-label="Where ticket runner runs">
+          <button id="tr-host-digitalocean" type="button" role="radio">A new DigitalOcean computer</button>
+          <button id="tr-host-server" type="button" role="radio">A computer I already have</button>
+        </div>
+        <div id="tr-server-fields" hidden>
+          <p>Any Ubuntu or Debian computer you can sign in to with SSH. It needs ports 80, 443 and 8000 free; we install Docker if it is missing. Sign in as root, or as a user that can use sudo without a password.</p>
+          <label for="tr-server-ip">IP address</label>
+          <input id="tr-server-ip" type="text" spellcheck="false" autocomplete="off" placeholder="203.0.113.10" />
+          <label for="tr-server-user">User name</label>
+          <input id="tr-server-user" type="text" spellcheck="false" autocomplete="off" placeholder="root" />
+          <label>Private key</label>
+          <p class="hint" id="tr-server-key-state"></p>
+          <div class="actions">
+            <button id="tr-server-key" type="button">Choose private key file</button>
+            <button id="tr-save-server" class="primary" type="button">Save this computer</button>
+          </div>
+        </div>
+        <p id="tr-host-error" class="error" role="alert"></p>
+      </section>
+
+      <section class="panel resource" id="tr-token-panel">
+        <div class="resource-head">
+          <h2>DigitalOcean key</h2>
+          <p id="tr-token-state" class="hint"></p>
+        </div>
+        <p>The same key your other apps use. If you already saved it, there is nothing to do here.</p>
+        <div class="actions">
+          <button id="tr-edit-token" type="button">Change</button>
+        </div>
+        <div id="tr-token-editor" hidden>
+          <p>On DigitalOcean's website, create a key with <strong>Full Access</strong>, copy it and paste it below.</p>
+          <p><button id="tr-create-token" type="button">Open DigitalOcean and create a key</button></p>
+          <label for="tr-do-token">Paste the key</label>
+          <input id="tr-do-token" type="password" spellcheck="false" autocomplete="off" />
+          <div class="actions">
+            <button id="tr-save-token" class="primary" type="button">Save this key</button>
+          </div>
+        </div>
+        <p id="tr-token-error" class="error" role="alert"></p>
+      </section>
+
+      <section class="panel resource">
+        <div class="resource-head">
+          <h2>Sign in with GitHub</h2>
+          <p id="tr-oauth-state" class="hint"></p>
+        </div>
+        <p>Optional. Lets your team sign in with their GitHub accounts. Until you add it, sign in with the admin user name and password shown after you deploy.</p>
+        <p>Create an OAuth app on GitHub. Use the callback URL below, then copy the client ID and a client secret here.</p>
+        <p><button id="tr-create-oauth" type="button">Open GitHub and create an OAuth app</button></p>
+        <p class="hint" id="tr-callback-hint"></p>
+        <label for="tr-client-id">Client ID</label>
+        <input id="tr-client-id" type="text" spellcheck="false" autocomplete="off" />
+        <label for="tr-client-secret">Client secret</label>
+        <input id="tr-client-secret" type="password" spellcheck="false" autocomplete="off" placeholder="Leave empty to keep the saved secret" />
+        <label for="tr-admin-logins">Admin GitHub logins</label>
+        <input id="tr-admin-logins" type="text" spellcheck="false" autocomplete="off" placeholder="your-github-login, a-teammate" />
+        <p class="hint">These people can create projects and decide who joins.</p>
+        <div class="actions">
+          <button id="tr-save-oauth" class="primary" type="button">Save GitHub sign-in</button>
+          <button id="tr-clear-oauth" type="button">Remove</button>
+        </div>
+        <p id="tr-oauth-error" class="error" role="alert"></p>
+      </section>
+
+      <section class="panel resource">
+        <div class="resource-head">
+          <h2>GitHub App</h2>
+          <p id="tr-app-state" class="hint"></p>
+        </div>
+        <p>Optional. Lets ticket runner read your repositories (files, pull requests, reviews, checks). It never writes to GitHub. Without it, projects cannot be linked to a repository.</p>
+        <p>Create a GitHub App with read-only access to contents, pull requests and checks. Use the webhook URL below and a webhook secret you make up, then generate a private key and paste the whole .pem file here.</p>
+        <p><button id="tr-create-app" type="button">Open GitHub and create an app</button></p>
+        <p class="hint" id="tr-webhook-hint"></p>
+        <label for="tr-app-id">App ID</label>
+        <input id="tr-app-id" type="text" inputmode="numeric" spellcheck="false" autocomplete="off" placeholder="123456" />
+        <label for="tr-app-slug">App slug</label>
+        <input id="tr-app-slug" type="text" spellcheck="false" autocomplete="off" placeholder="my-ticket-runner" />
+        <label for="tr-app-key">Private key (.pem)</label>
+        <textarea id="tr-app-key" rows="5" spellcheck="false" autocomplete="off" placeholder="Leave empty to keep the saved key"></textarea>
+        <div class="actions">
+          <button id="tr-import-app-key" type="button">Choose .pem file</button>
+        </div>
+        <label for="tr-webhook-secret">Webhook secret</label>
+        <input id="tr-webhook-secret" type="password" spellcheck="false" autocomplete="off" placeholder="Leave empty to keep the saved secret" />
+        <div class="actions">
+          <button id="tr-save-app" class="primary" type="button">Save GitHub App</button>
+          <button id="tr-clear-app" type="button">Remove</button>
+        </div>
+        <p id="tr-app-error" class="error" role="alert"></p>
+      </section>
+
+      <section class="panel resource">
+        <div class="resource-head">
+          <h2>Where ticket runner runs</h2>
+          <p id="tr-server-state" class="hint"></p>
+        </div>
+        <div id="tr-place-fields">
+          <label for="tr-region">Place</label>
+          <select id="tr-region"></select>
+          <p class="hint">Choose a place close to your team.</p>
+        </div>
+        <p class="hint">After you change a GitHub setting, choose Update so the server gets it.</p>
+        <div class="actions">
+          <button id="tr-deploy" class="primary" type="button">Create ticket runner</button>
+          <button id="tr-delete" type="button" hidden>Remove this computer</button>
+        </div>
+        <p id="tr-status" class="hint"></p>
+        <div id="tr-error" class="error-banner" role="alert" hidden>
+          <p id="tr-error-text"></p>
+          <button id="tr-error-close" class="banner-close" type="button" aria-label="Close">×</button>
+        </div>
+      </section>
+
+      <section class="panel" id="tr-finished" hidden>
+        <h2>Ticket runner is ready</h2>
+        <p id="tr-finished-detail"></p>
+        <p>Sign in with this user name and password until GitHub sign-in is set up. Keep the password private.</p>
+        <table class="dns">
+          <tbody>
+            <tr><th>Address</th><td id="tr-url"></td></tr>
+            <tr><th>User name</th><td id="tr-admin-user"></td></tr>
+            <tr><th>Password</th><td id="tr-admin-password"></td></tr>
+          </tbody>
+        </table>
+        <div class="actions">
+          <button id="tr-open" class="primary" type="button">Open ticket runner</button>
+          <button id="tr-copy-password" type="button">Copy password</button>
+        </div>
+      </section>
+
+      <section class="panel" id="tr-domain-panel" hidden>
+        <h2>Use your own domain</h2>
+        <p>Recommended: GitHub sign-in and your teammates' agents work best over HTTPS. Type a domain you own, add the row below where you manage that domain, then tell us the row is in place.</p>
+        <label for="tr-domain">Domain you own</label>
+        <input id="tr-domain" type="text" spellcheck="false" autocomplete="off" placeholder="example.com" />
+        <div class="actions">
+          <button id="tr-save-domain" class="primary" type="button">Add domain</button>
+        </div>
+        <div id="tr-domain-instructions" hidden>
+          <table class="dns">
+            <thead>
+              <tr><th>Type</th><th>Name</th><th>Value</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>A</td><td id="tr-dns-name">tickets</td><td id="tr-dns-value"></td></tr>
+            </tbody>
+          </table>
+          <p class="hint" id="tr-https-state"></p>
+          <p class="hint">After HTTPS is on, update the callback URL in your GitHub OAuth app and the webhook URL in your GitHub App to the new https addresses above.</p>
+          <div class="actions">
+            <button id="tr-enable-https" class="primary" type="button">The row is in place</button>
+          </div>
+        </div>
+        <p id="tr-domain-error" class="error" role="alert"></p>
+      </section>
+    </main>
+      </div>
       <div id="view-workspace" class="view" hidden>
         <div class="workspace">
           <section class="workspace-browser">

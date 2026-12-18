@@ -741,10 +741,15 @@ fn require_field(value: &str, label: &str) -> Result<(), String> {
 }
 
 fn wait_for_ip(config: &DeploymentConfig) -> Result<String, String> {
+    wait_for_droplet_ip(&config.digital_ocean_token, config.droplet_id)
+}
+
+/// Waits until DigitalOcean reports a public IPv4 address for the droplet.
+pub(crate) fn wait_for_droplet_ip(token: &str, droplet_id: u64) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(180);
-    let path = format!("/droplets/{}", config.droplet_id);
+    let path = format!("/droplets/{droplet_id}");
     loop {
-        let body = do_request(&config.digital_ocean_token, "GET", &path, None)?;
+        let body = do_request(token, "GET", &path, None)?;
         if let Some(ip) = public_ip(&body) {
             return Ok(ip);
         }
@@ -758,7 +763,7 @@ fn wait_for_ip(config: &DeploymentConfig) -> Result<String, String> {
     }
 }
 
-fn public_ip(body: &Value) -> Option<String> {
+pub(crate) fn public_ip(body: &Value) -> Option<String> {
     let networks = body.pointer("/droplet/networks/v4")?.as_array()?;
     networks.iter().find_map(|network| {
         let kind = network.get("type").and_then(Value::as_str)?;
@@ -773,7 +778,7 @@ fn public_ip(body: &Value) -> Option<String> {
     })
 }
 
-fn wait_for_ssh(ip: &str) -> Result<(), String> {
+pub(crate) fn wait_for_ssh(ip: &str) -> Result<(), String> {
     let address: SocketAddr = format!("{ip}:22")
         .parse()
         .map_err(|_| format!("{ip} is not a usable IP address."))?;
@@ -791,7 +796,15 @@ fn wait_for_ssh(ip: &str) -> Result<(), String> {
 }
 
 fn generate_ssh_key(data_dir: &Path, config: &mut DeploymentConfig) -> Result<(), String> {
-    let dir = data_dir.join("ssh");
+    let (private_key, public_key) = generate_ssh_keypair(data_dir, "documents-shell")?;
+    config.ssh_private_key = private_key;
+    config.ssh_public_key = public_key;
+    Ok(())
+}
+
+/// Makes a new ed25519 key in `<dir>/ssh/` and returns (private key, public key).
+pub(crate) fn generate_ssh_keypair(dir: &Path, comment: &str) -> Result<(String, String), String> {
+    let dir = dir.join("ssh");
     fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
     let key = dir.join("id_ed25519");
     let _ = fs::remove_file(&key);
@@ -805,21 +818,22 @@ fn generate_ssh_key(data_dir: &Path, config: &mut DeploymentConfig) -> Result<()
             "-N",
             "",
             "-C",
-            "documents-shell",
+            comment,
         ])
         .status()
         .map_err(|err| format!("ssh-keygen failed: {err}"))?;
     if !status.success() {
         return Err("ssh-keygen could not create a key.".into());
     }
-    config.ssh_private_key = fs::read_to_string(&key).map_err(|err| err.to_string())?;
-    config.ssh_public_key =
-        fs::read_to_string(dir.join("id_ed25519.pub")).map_err(|err| err.to_string())?;
-    config.ssh_public_key = config.ssh_public_key.trim().to_string();
-    Ok(())
+    let private_key = fs::read_to_string(&key).map_err(|err| err.to_string())?;
+    let public_key = fs::read_to_string(dir.join("id_ed25519.pub"))
+        .map_err(|err| err.to_string())?
+        .trim()
+        .to_string();
+    Ok((private_key, public_key))
 }
 
-fn write_private_key(data_dir: &Path, private_key: &str) -> Result<PathBuf, String> {
+pub(crate) fn write_private_key(data_dir: &Path, private_key: &str) -> Result<PathBuf, String> {
     let path = data_dir.join("ssh").join("id_ed25519");
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
@@ -860,7 +874,7 @@ fn pinned_compose(api_version: &str, ui_version: &str) -> String {
         )
 }
 
-fn highest_published(image: &str) -> Result<String, String> {
+pub(crate) fn highest_published(image: &str) -> Result<String, String> {
     let tags = docker_hub_tags(image)?;
     highest_version(&tags).ok_or_else(|| {
         "The newest app is not published yet. Try again after the next build.".into()
@@ -1023,7 +1037,7 @@ fn upload_env(
     )
 }
 
-fn ssh_run(
+pub(crate) fn ssh_run(
     key: &Path,
     known_hosts: &Path,
     user: &str,
@@ -1313,7 +1327,7 @@ fn create_private_file(path: &Path) -> Result<File, String> {
     }
 }
 
-fn do_request(token: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+pub(crate) fn do_request(token: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
     let url = format!("{API}{path}");
     let request = match method {
         "GET" => ureq::get(&url),
@@ -1377,7 +1391,7 @@ fn read_config(path: &Path) -> Result<DeploymentConfig, String> {
     serde_json::from_str(&text).map_err(|err| format!("Deployment settings are unreadable: {err}"))
 }
 
-fn random_token(len: usize) -> String {
+pub(crate) fn random_token(len: usize) -> String {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut bytes = vec![0u8; len];
     let mut file = File::open("/dev/urandom").expect("urandom");
@@ -1413,7 +1427,7 @@ fn ensure_dns(config: &DeploymentConfig) -> Result<(), String> {
     }
 }
 
-fn host_points_at(host: &str, ip: &str) -> bool {
+pub(crate) fn host_points_at(host: &str, ip: &str) -> bool {
     let Ok(expected) = ip.parse::<IpAddr>() else {
         return false;
     };
@@ -1532,11 +1546,11 @@ pub fn api_host(domain: &str) -> String {
     }
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn nonempty(value: &str) -> Option<&str> {
+pub(crate) fn nonempty(value: &str) -> Option<&str> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         None
@@ -1545,7 +1559,7 @@ fn nonempty(value: &str) -> Option<&str> {
     }
 }
 
-fn reject_secret_text(label: &str, value: &str) -> Result<(), String> {
+pub(crate) fn reject_secret_text(label: &str, value: &str) -> Result<(), String> {
     if value
         .chars()
         .any(|character| character.is_control() || character.is_whitespace())
@@ -1558,7 +1572,7 @@ fn reject_secret_text(label: &str, value: &str) -> Result<(), String> {
     }
 }
 
-fn working_message() -> String {
+pub(crate) fn working_message() -> String {
     "Working on making your app. This can take a while. Leave this window open.".into()
 }
 
@@ -1669,7 +1683,7 @@ fn valid_sign_in_email(value: &str) -> bool {
             .all(|character| character.is_ascii() && character != '@')
 }
 
-fn valid_region(value: &str) -> bool {
+pub(crate) fn valid_region(value: &str) -> bool {
     let mut chars = value.chars();
     matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
         && value.len() <= 32
@@ -1678,7 +1692,7 @@ fn valid_region(value: &str) -> bool {
             .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit())
 }
 
-fn require_ip(value: &str) -> Result<IpAddr, String> {
+pub(crate) fn require_ip(value: &str) -> Result<IpAddr, String> {
     value
         .parse()
         .map_err(|_| format!("{value} is not a usable IP address."))
@@ -1747,7 +1761,7 @@ fn deploy_blockers(config: &DeploymentConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn require_target_ip(value: &str) -> Result<IpAddr, String> {
+pub(crate) fn require_target_ip(value: &str) -> Result<IpAddr, String> {
     let address = require_ip(value)?;
     if address.is_unspecified() || address.is_multicast() {
         return Err(format!("{value} is not a usable IP address."));
@@ -1755,7 +1769,7 @@ fn require_target_ip(value: &str) -> Result<IpAddr, String> {
     Ok(address)
 }
 
-fn valid_ssh_user(value: &str) -> bool {
+pub(crate) fn valid_ssh_user(value: &str) -> bool {
     let mut chars = value.chars();
     match chars.next() {
         Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
@@ -1767,7 +1781,7 @@ fn valid_ssh_user(value: &str) -> bool {
         })
 }
 
-fn load_private_key(path: &Path) -> Result<String, String> {
+pub(crate) fn load_private_key(path: &Path) -> Result<String, String> {
     if !path.is_file() {
         return Err("Choose the private key file.".into());
     }
@@ -1788,7 +1802,7 @@ fn load_private_key(path: &Path) -> Result<String, String> {
     Ok(format!("{trimmed}\n"))
 }
 
-fn public_from_private(data_dir: &Path, private_key: &str) -> Result<String, String> {
+pub(crate) fn public_from_private(data_dir: &Path, private_key: &str) -> Result<String, String> {
     let path = write_private_key(data_dir, private_key)?;
     let output = Command::new("ssh-keygen")
         .arg("-y")
@@ -1823,14 +1837,16 @@ fn remote_command(user: &str, command: &str) -> String {
 }
 
 fn safe_remote_path(path: &str) -> bool {
-    (path.starts_with("/opt/fourss/") || path.starts_with("/tmp/buho-"))
+    (path.starts_with("/opt/fourss/")
+        || path.starts_with("/opt/ticket-runner/")
+        || path.starts_with("/tmp/buho-"))
         && !path.contains("..")
         && !path.chars().any(|character| {
             character.is_whitespace() || matches!(character, '\'' | '"' | ';' | '&' | '|')
         })
 }
 
-fn place_file(
+pub(crate) fn place_file(
     key: &Path,
     known_hosts: &Path,
     user: &str,
@@ -1839,7 +1855,9 @@ fn place_file(
     remote_path: &str,
     mode: &str,
 ) -> Result<(), String> {
-    if !safe_remote_path(remote_path) || !remote_path.starts_with("/opt/fourss/") {
+    let allowed_root =
+        remote_path.starts_with("/opt/fourss/") || remote_path.starts_with("/opt/ticket-runner/");
+    if !safe_remote_path(remote_path) || !allowed_root {
         return Err("Could not choose a place for the file.".into());
     }
     if !matches!(mode, "600" | "644" | "755") {
@@ -1936,7 +1954,7 @@ fn ssh_destination(user: &str, ip: &str) -> Result<String, String> {
     }
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
@@ -1962,6 +1980,17 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+
+    #[test]
+    fn remote_paths_allow_both_apps_and_nothing_else() {
+        assert!(super::safe_remote_path("/opt/fourss/desktop-shell/deploy/.env"));
+        assert!(super::safe_remote_path("/opt/ticket-runner/.env"));
+        assert!(super::safe_remote_path("/opt/ticket-runner/docker-compose.yml"));
+        assert!(super::safe_remote_path("/tmp/buho-stage-abc/payload"));
+        assert!(!super::safe_remote_path("/opt/ticket-runner/../etc/passwd"));
+        assert!(!super::safe_remote_path("/etc/ticket-runner/.env"));
+        assert!(!super::safe_remote_path("/opt/ticket-runner/a b"));
+    }
 
     use super::*;
 

@@ -17,6 +17,7 @@ mod server;
 mod settings;
 mod tabs;
 mod terminal;
+mod ticket_runner;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,6 +49,8 @@ struct Shell {
     deploy_status: Arc<Mutex<String>>,
     deploy_running: Arc<AtomicBool>,
     backup_running: AtomicBool,
+    ticket_runner_status: Arc<Mutex<String>>,
+    ticket_runner_running: Arc<AtomicBool>,
 }
 
 #[derive(Serialize)]
@@ -107,6 +110,8 @@ impl Shell {
             deploy_status: Arc::new(Mutex::new(String::new())),
             deploy_running: Arc::new(AtomicBool::new(false)),
             backup_running: AtomicBool::new(false),
+            ticket_runner_status: Arc::new(Mutex::new(String::new())),
+            ticket_runner_running: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -138,7 +143,23 @@ impl Shell {
             &self.data_dir,
             &status,
             self.deploy_running.load(Ordering::SeqCst),
+            &self.ticket_runner_view()?,
         )
+    }
+
+    fn ticket_runner_view(&self) -> Result<ticket_runner::TicketRunnerView, String> {
+        let config = ticket_runner::ensure_config(&self.data_dir)?;
+        let status = self
+            .ticket_runner_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Ok(ticket_runner::view(
+            &config,
+            ticket_runner::has_digital_ocean_token(&self.data_dir),
+            &status,
+            self.ticket_runner_running.load(Ordering::SeqCst),
+        ))
     }
 
     fn session_state(&self, session: &Session) -> ShellState {
@@ -370,16 +391,150 @@ fn catalog_view(shell: tauri::State<Shell>) -> Result<catalog::CatalogView, Stri
     journal::logged("apps", shell.catalog())
 }
 
+/// Instance id -> whether that app answered its last health check.
 #[tauri::command]
-fn app_health(shell: tauri::State<Shell>) -> bool {
-    let Ok(view) = shell.catalog() else {
-        return catalog::note_health(None);
-    };
-    let api_url = view
-        .instances
-        .first()
-        .and_then(|instance| instance.api_url.as_deref());
-    catalog::note_health(api_url.and_then(catalog::health_url))
+fn app_health(shell: tauri::State<Shell>) -> std::collections::HashMap<String, bool> {
+    match shell.catalog() {
+        Ok(view) => catalog::instance_health(&view),
+        Err(_) => std::collections::HashMap::new(),
+    }
+}
+
+#[tauri::command]
+fn ticket_runner_state(shell: tauri::State<Shell>) -> Result<ticket_runner::TicketRunnerView, String> {
+    journal::logged("read ticket runner", shell.ticket_runner_view())
+}
+
+#[tauri::command]
+fn save_ticket_runner(
+    shell: tauri::State<Shell>,
+    input: ticket_runner::TicketRunnerInput,
+) -> Result<ticket_runner::TicketRunnerView, String> {
+    journal::logged_plain(
+        "save ticket runner",
+        ticket_runner::save_input(&shell.data_dir, input),
+    )?;
+    journal::logged("read ticket runner", shell.ticket_runner_view())
+}
+
+#[tauri::command]
+fn save_ticket_runner_domain(
+    shell: tauri::State<Shell>,
+    domain: String,
+) -> Result<ticket_runner::TicketRunnerView, String> {
+    journal::logged_plain(
+        "ticket runner domain",
+        ticket_runner::save_domain(&shell.data_dir, &domain),
+    )?;
+    journal::logged("read ticket runner", shell.ticket_runner_view())
+}
+
+#[tauri::command]
+fn save_ticket_runner_host(
+    shell: tauri::State<Shell>,
+    host: String,
+) -> Result<ticket_runner::TicketRunnerView, String> {
+    if shell.ticket_runner_running.load(Ordering::SeqCst) {
+        return journal::logged("ticket runner host", Err("Wait for ticket runner to finish first.".into()));
+    }
+    journal::logged_plain("ticket runner host", ticket_runner::save_host(&shell.data_dir, &host))?;
+    journal::logged("read ticket runner", shell.ticket_runner_view())
+}
+
+/// Saves your own computer for ticket runner. The private key is read from `key_path` here, in Rust.
+#[tauri::command]
+fn save_ticket_runner_server(
+    shell: tauri::State<Shell>,
+    ip: String,
+    user: String,
+    key_path: String,
+) -> Result<ticket_runner::TicketRunnerView, String> {
+    if shell.ticket_runner_running.load(Ordering::SeqCst) {
+        return journal::logged("ticket runner computer", Err("Wait for ticket runner to finish first.".into()));
+    }
+    journal::logged_plain(
+        "ticket runner computer",
+        ticket_runner::save_own_server(&shell.data_dir, &ip, &user, Path::new(key_path.trim())),
+    )?;
+    journal::logged("read ticket runner", shell.ticket_runner_view())
+}
+
+#[tauri::command]
+fn delete_ticket_runner_server(
+    shell: tauri::State<Shell>,
+) -> Result<ticket_runner::TicketRunnerView, String> {
+    if shell.ticket_runner_running.load(Ordering::SeqCst) {
+        return journal::logged(
+            "remove ticket runner",
+            Err("Wait until we finish working on ticket runner.".into()),
+        );
+    }
+    journal::logged_plain(
+        "remove ticket runner",
+        ticket_runner::delete_server(&shell.data_dir),
+    )?;
+    journal::logged("read ticket runner", shell.ticket_runner_view())
+}
+
+/// Runs a ticket-runner job (deploy or HTTPS) on its own thread, with its own status and running flag, so it
+/// never blocks or is blocked by a Fourss deploy.
+fn start_ticket_runner_job(
+    app: AppHandle,
+    shell: &Shell,
+    label: &'static str,
+    job: fn(&Path, &mut dyn FnMut(String)) -> Result<ticket_runner::TicketRunnerConfig, String>,
+) -> Result<ticket_runner::TicketRunnerView, String> {
+    if shell
+        .ticket_runner_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return journal::logged(label, Err("We are already working on ticket runner.".into()));
+    }
+    let data_dir = shell.data_dir.clone();
+    let status = Arc::clone(&shell.ticket_runner_status);
+    let running = Arc::clone(&shell.ticket_runner_running);
+    status
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    std::thread::spawn(move || {
+        let mut report = |message: String| {
+            let mut slot = status.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = message;
+            let _ = app.emit("ticket-runner-status", slot.clone());
+            let _ = app.emit("catalog-updated", ());
+        };
+        let outcome = job(&data_dir, &mut report);
+        let message = match outcome {
+            Ok(_) => ticket_runner::READY.to_string(),
+            Err(err) => {
+                journal::write(label, &err);
+                ticket_runner::plain_failure(&err)
+            }
+        };
+        *status.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = message.clone();
+        running.store(false, Ordering::SeqCst);
+        let _ = app.emit("ticket-runner-status", message);
+        let _ = app.emit("catalog-updated", ());
+    });
+    journal::logged("read ticket runner", shell.ticket_runner_view())
+}
+
+#[tauri::command]
+fn start_ticket_runner_deploy(
+    app: AppHandle,
+    shell: tauri::State<Shell>,
+) -> Result<ticket_runner::TicketRunnerView, String> {
+    start_ticket_runner_job(app, &shell, "deploy ticket runner", ticket_runner::provision)
+}
+
+#[tauri::command]
+fn start_ticket_runner_https(
+    app: AppHandle,
+    shell: tauri::State<Shell>,
+) -> Result<ticket_runner::TicketRunnerView, String> {
+    start_ticket_runner_job(app, &shell, "secure ticket runner", ticket_runner::install_https)
 }
 
 #[tauri::command]
@@ -479,6 +634,19 @@ fn external_page_allowed(url: &str) -> bool {
         || url == app_update::DOWNLOAD_MAC_URL
         || url == app_update::DOWNLOAD_WINDOWS_URL
         || url == app_update::SITE_URL
+        || url == ticket_runner::GITHUB_OAUTH_NEW_URL
+        || url == ticket_runner::GITHUB_APP_NEW_URL
+}
+
+/// Opens the deployed ticket runner in the system browser. The address comes from the saved settings, not the
+/// page, so this cannot be used to open anything else.
+#[tauri::command]
+fn open_ticket_runner(shell: tauri::State<Shell>) -> Result<(), String> {
+    let view = journal::logged("read ticket runner", shell.ticket_runner_view())?;
+    if view.app_url.is_empty() {
+        return journal::logged("open ticket runner", Err("Create ticket runner first.".into()));
+    }
+    journal::logged("open ticket runner", open_in_browser(&view.app_url))
 }
 
 fn browser_command(url: &str) -> Command {
@@ -878,6 +1046,15 @@ pub fn run() {
             download_backup,
             catalog_view,
             app_health,
+            ticket_runner_state,
+            save_ticket_runner,
+            save_ticket_runner_domain,
+            delete_ticket_runner_server,
+            start_ticket_runner_deploy,
+            start_ticket_runner_https,
+            open_ticket_runner,
+            save_ticket_runner_host,
+            save_ticket_runner_server,
             tabs::workspace_state,
             tabs::workspace_new_tab,
             tabs::workspace_open_tab,

@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import { openFourssWorkspace } from "../chrome/shell";
+import { FOURSS_INSTANCE_ID } from "../contracts/catalog";
 import { logError } from "../log";
 import { DROPLET_SIZE, RESEND_URL, TOKEN_URL, type AppUpdate, type Deployment, type RegionChoice, type ReleaseVersions } from "./types";
 
@@ -1128,7 +1129,8 @@ export function mountDeploy(): void {
 
 export async function refreshAppHealth(): Promise<void> {
   try {
-    const next = await invoke<boolean>("app_health");
+    const health = await invoke<Record<string, boolean>>("app_health");
+    const next = health[FOURSS_INSTANCE_ID] === true;
     if (next === appHealthy) {
       return;
     }

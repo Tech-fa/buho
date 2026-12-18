@@ -1,19 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { logError } from "../log";
-import { openBrowser, openFourssSetup } from "../chrome/shell";
+import { openBrowser, openSetup } from "../chrome/shell";
 import type { AppInstance, CatalogView, InstanceStatus } from "../contracts/catalog";
 import "./home.css";
 
 const root = document.querySelector("#view-home") as HTMLElement;
 
 let catalog: CatalogView | null = null;
-let appHealthy = false;
+/** Instance id -> whether its app answered the last health check. */
+let health: Record<string, boolean> = {};
 
-function shownStatus(status: InstanceStatus): InstanceStatus {
-  if (status === "deploying") return "deploying";
-  if (appHealthy) return "running";
-  return status;
+function shownStatus(instance: AppInstance): InstanceStatus {
+  if (instance.status === "deploying") return "deploying";
+  if (health[instance.id]) return "running";
+  return instance.status;
 }
 
 function labelFor(status: InstanceStatus): string {
@@ -33,13 +34,13 @@ function card(instance: AppInstance, summary: string): HTMLButtonElement {
   const detail = document.createElement("p");
   detail.textContent = summary;
   copy.append(title, detail);
-  const status = shownStatus(instance.status);
+  const status = shownStatus(instance);
   const pill = document.createElement("span");
   pill.className = `status-pill ${status}`;
   pill.textContent = `${labelFor(status)} · Settings`;
   button.append(copy, pill);
   button.addEventListener("click", () => {
-    openFourssSetup();
+    openSetup(instance.id);
   });
   return button;
 }
@@ -48,8 +49,6 @@ function render(view: CatalogView): void {
   if (!root) {
     return;
   }
-  const product = view.products[0];
-  const instance = view.instances[0];
   root.replaceChildren();
   const page = document.createElement("div");
   page.className = "home";
@@ -69,8 +68,9 @@ function render(view: CatalogView): void {
   header.append(eyebrow, heading, intro, browser);
   const list = document.createElement("div");
   list.className = "home-list";
-  if (instance && product) {
-    list.append(card(instance, product.summary));
+  for (const instance of view.instances) {
+    const product = view.products.find((item) => item.id === instance.productId);
+    list.append(card(instance, product?.summary ?? ""));
   }
   page.append(header, list);
   root.append(page);
@@ -86,16 +86,16 @@ export async function refreshCatalog(): Promise<void> {
 }
 
 export async function refreshAppHealth(): Promise<void> {
-  let next = false;
+  let next: Record<string, boolean> = {};
   try {
-    next = await invoke<boolean>("app_health");
+    next = await invoke<Record<string, boolean>>("app_health");
   } catch (error) {
     logError("app health", error);
   }
-  if (next === appHealthy) {
+  if (JSON.stringify(next) === JSON.stringify(health)) {
     return;
   }
-  appHealthy = next;
+  health = next;
   if (catalog) {
     render(catalog);
   }

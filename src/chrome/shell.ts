@@ -1,20 +1,23 @@
 import { invoke } from "@tauri-apps/api/core";
-import { FOURSS_INSTANCE_ID, type Route } from "../contracts/catalog";
+import { FOURSS_INSTANCE_ID, TICKET_RUNNER_INSTANCE_ID, type InstanceId, type Route } from "../contracts/catalog";
 import { getRoute, setRoute, subscribe } from "./router";
 import "./chrome.css";
 
 const home = document.querySelector("#view-home") as HTMLElement;
 const setup = document.querySelector("#view-setup") as HTMLElement;
+const ticketRunner = document.querySelector("#view-ticket-runner") as HTMLElement;
 const workspace = document.querySelector("#view-workspace") as HTMLElement;
 const back = document.querySelector("#back-apps") as HTMLButtonElement;
 const browser = document.querySelector("#open-browser") as HTMLButtonElement;
 
 function paint(route: Route): void {
-  if (!home || !setup || !workspace || !back || !browser) {
+  if (!home || !setup || !ticketRunner || !workspace || !back || !browser) {
     return;
   }
+  const ticketRunnerOpen = route.name === "setup" && route.instanceId === TICKET_RUNNER_INSTANCE_ID;
   home.hidden = route.name !== "home";
-  setup.hidden = route.name !== "setup";
+  setup.hidden = route.name !== "setup" || ticketRunnerOpen;
+  ticketRunner.hidden = !ticketRunnerOpen;
   workspace.hidden = route.name !== "workspace";
   back.hidden = route.name === "home";
   browser.hidden = route.name === "workspace";
@@ -35,7 +38,11 @@ export function openBrowser(): void {
 }
 
 export function openFourssSetup(): void {
-  setRoute({ name: "setup", instanceId: FOURSS_INSTANCE_ID });
+  openSetup(FOURSS_INSTANCE_ID);
+}
+
+export function openSetup(instanceId: InstanceId): void {
+  setRoute({ name: "setup", instanceId });
 }
 
 export function openFourssWorkspace(): void {

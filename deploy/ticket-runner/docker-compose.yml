@@ -1,0 +1,66 @@
+# ticket-runner as Buho installs it: Postgres in `db`, the web app and the background worker on one image.
+# Buho uploads this file to /opt/ticket-runner/ with a .env beside it (POSTGRES_PASSWORD, SECRET_KEY,
+# PUBLIC_URL, the break-glass login and the optional GitHub settings). Buho pins TICKET_RUNNER_VERSION.
+# TICKET_RUNNER_BIND starts as 8000 (open on the server's IP); https.sh sets it to 127.0.0.1:8000 so only
+# nginx reaches the app.
+
+name: ticket-runner
+
+x-database: &database
+  DATABASE_URL: postgresql://ticket_runner:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/ticket_runner
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ticket_runner
+      POSTGRES_USER: ticket_runner
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      # UTF-8 and the C collation, as ticket-runner expects.
+      POSTGRES_INITDB_ARGS: --encoding=UTF8 --locale=C
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "ticket_runner", "-d", "ticket_runner"]
+      interval: 5s
+      timeout: 5s
+      start_period: 30s
+      retries: 10
+
+  web:
+    image: techfa22/ticket-runner:${TICKET_RUNNER_VERSION:-latest}
+    env_file: .env
+    environment: *database
+    restart: unless-stopped
+    ports:
+      - "${TICKET_RUNNER_BIND:-8000}:8000"
+    volumes:
+      - data:/data
+    depends_on:
+      db:
+        condition: service_healthy
+
+  worker:
+    image: techfa22/ticket-runner:${TICKET_RUNNER_VERSION:-latest}
+    command: ["ticket-runner", "worker"]
+    env_file: .env
+    environment: *database
+    restart: unless-stopped
+    volumes:
+      - data:/data
+    depends_on:
+      db:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(0 if time.time() - os.path.getmtime('/data/runner.beat') < 600 else 1)"]
+      interval: 60s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+volumes:
+  data:
+  pgdata:
