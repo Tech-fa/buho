@@ -529,6 +529,37 @@ fn start_ticket_runner_deploy(
     start_ticket_runner_job(app, &shell, "deploy ticket runner", ticket_runner::provision)
 }
 
+/// Async: these sign in to the server over SSH, which can take a few seconds.
+#[tauri::command(async)]
+fn ticket_runner_updates(shell: tauri::State<Shell>) -> Result<ticket_runner::ServerUpdates, String> {
+    if shell.ticket_runner_running.load(Ordering::SeqCst) {
+        return Ok(ticket_runner::ServerUpdates::default());
+    }
+    journal::logged_plain("ticket runner updates", ticket_runner::server_updates(&shell.data_dir))
+}
+
+#[tauri::command(async)]
+fn set_ticket_runner_auto_update(
+    shell: tauri::State<Shell>,
+    enabled: bool,
+) -> Result<ticket_runner::ServerUpdates, String> {
+    if shell.ticket_runner_running.load(Ordering::SeqCst) {
+        return journal::logged("ticket runner auto-update", Err("Wait for ticket runner to finish first.".into()));
+    }
+    journal::logged_plain(
+        "ticket runner auto-update",
+        ticket_runner::set_auto_update(&shell.data_dir, enabled),
+    )
+}
+
+/// Async so the port checks (up to ten seconds when a firewall drops them) never block the window.
+#[tauri::command(async)]
+fn check_ticket_runner_domain(
+    shell: tauri::State<Shell>,
+) -> Result<ticket_runner::DomainChecks, String> {
+    journal::logged("check ticket runner domain", ticket_runner::domain_checks(&shell.data_dir))
+}
+
 #[tauri::command]
 fn start_ticket_runner_https(
     app: AppHandle,
@@ -1049,6 +1080,9 @@ pub fn run() {
             ticket_runner_state,
             save_ticket_runner,
             save_ticket_runner_domain,
+            check_ticket_runner_domain,
+            ticket_runner_updates,
+            set_ticket_runner_auto_update,
             delete_ticket_runner_server,
             start_ticket_runner_deploy,
             start_ticket_runner_https,

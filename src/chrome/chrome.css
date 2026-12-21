@@ -45,9 +45,16 @@ body.workspace-open .chrome-title {
   display: none;
 }
 
-#view-home,
-#view-setup {
+#view-home {
   overflow: auto;
+}
+
+/* Setup pages scroll inside: the steps sidebar and the open section each scroll on their own. */
+#view-setup:not([hidden]),
+#view-ticket-runner:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 #view-workspace:not([hidden]) {

@@ -9,6 +9,9 @@
 //! certificate in front for `tickets.<domain>`.
 
 use std::fs;
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +33,7 @@ pub const HOST_SERVER: &str = "server";
 const COMPOSE_FILE: &str = include_str!("../../deploy/ticket-runner/docker-compose.yml");
 const DEPLOY_SCRIPT: &str = include_str!("../../deploy/ticket-runner/deploy.sh");
 const HTTPS_SCRIPT: &str = include_str!("../../deploy/ticket-runner/https.sh");
+const UPDATE_SCRIPT: &str = include_str!("../../deploy/ticket-runner/update.sh");
 pub const READY: &str = "Ticket runner is ready.";
 /// GitHub pages the setup screen may open.
 pub const GITHUB_OAUTH_NEW_URL: &str = "https://github.com/settings/applications/new";
@@ -62,6 +66,8 @@ pub struct TicketRunnerConfig {
     pub domain: String,
     pub https_ready: bool,
     pub installed: bool,
+    /// The server updates itself to each newly published version (update.sh and its systemd timer).
+    pub auto_update: bool,
 }
 
 /// A change from the setup page. A missing field keeps the saved value; an empty string clears it.
@@ -112,6 +118,23 @@ pub struct TicketRunnerView {
     pub has_github_webhook_secret: bool,
     pub oauth_callback_url: String,
     pub webhook_url: String,
+    pub auto_update: bool,
+}
+
+/// What the server says about its updates (update.sh --status).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServerUpdates {
+    /// The version the server runs now.
+    pub version: String,
+    /// The update timer is on.
+    pub auto_update: bool,
+    /// The last automatic check: up-to-date, updated, rolled-back or failed ("" before the first).
+    pub result: String,
+    pub detail: String,
+    /// UTC times, as 2026-12-19T15:00:00Z.
+    pub checked_at: String,
+    pub updated_at: String,
 }
 
 pub fn config_path(data_dir: &Path) -> PathBuf {
@@ -358,11 +381,10 @@ fn read_pem(path: &Path) -> Result<String, String> {
 
 pub fn save_domain(data_dir: &Path, domain: &str) -> Result<TicketRunnerConfig, String> {
     let mut config = ensure_config(data_dir)?;
-    let domain = deploy::normalize_domain(domain)?;
-    if domain.starts_with(&format!("{HOST_LABEL}.")) {
-        return Err(format!(
-            "Type the domain you own, such as example.com. We add {HOST_LABEL}. in front of it."
-        ));
+    let mut domain = deploy::normalize_domain(domain)?;
+    // tickets.example.com typed in full means example.com: we add tickets. ourselves.
+    if let Some(rest) = domain.strip_prefix(&format!("{HOST_LABEL}.")) {
+        domain = deploy::normalize_domain(rest)?;
     }
     if domain != config.domain {
         config.https_ready = false;
@@ -453,6 +475,7 @@ pub fn view(
         domain: config.domain.clone(),
         app_host: app_host(&config.domain),
         https_ready: config.https_ready,
+        auto_update: config.auto_update,
         github_client_id: config.github_client_id.clone(),
         has_github_client_secret: !config.github_client_secret.is_empty(),
         admin_github_logins: config.admin_github_logins.clone(),
@@ -505,6 +528,10 @@ impl Remote {
     fn run(&self, command: &str) -> Result<(), String> {
         // A user other than root runs it through `sudo -n`.
         deploy::ssh_run(&self.key, &self.known_hosts, &self.user, &self.ip, command)
+    }
+
+    fn read(&self, command: &str) -> Result<String, String> {
+        deploy::ssh_read(&self.key, &self.known_hosts, &self.user, &self.ip, command)
     }
 
     fn place(&self, local: &Path, name: &str, mode: &str) -> Result<(), String> {
@@ -577,10 +604,15 @@ pub fn provision(data_dir: &Path, report: &mut dyn FnMut(String)) -> Result<Tick
     remote.run(&format!("bash {REMOTE_DIR}/deploy.sh"))?;
     config.installed = true;
     write_config(data_dir, &config)?;
+    // Keep the updater current; a reinstall keeps auto-update on if it was.
+    remote.upload(data_dir, "update.sh", UPDATE_SCRIPT, "755")?;
+    if config.auto_update {
+        remote.run(&format!("bash {REMOTE_DIR}/update.sh --install"))?;
+    }
 
     if config.https_ready {
         report("Checking that your domain still points at the computer.".into());
-        if let Err(err) = apply_https(data_dir, &config, &remote) {
+        if let Err(err) = apply_https(data_dir, &config, &remote, report) {
             config.https_ready = false;
             write_config(data_dir, &config)?;
             // Back to plain HTTP: write the http .env and restart, so PUBLIC_URL matches what works.
@@ -590,6 +622,62 @@ pub fn provision(data_dir: &Path, report: &mut dyn FnMut(String)) -> Result<Tick
         }
     }
     Ok(config)
+}
+
+/// Turns the server's auto-update on or off. Needs ticket runner installed.
+pub fn set_auto_update(data_dir: &Path, enabled: bool) -> Result<ServerUpdates, String> {
+    let mut config = ensure_config(data_dir)?;
+    if !config.installed {
+        return Err("Install ticket runner first.".into());
+    }
+    let remote = Remote::open(data_dir, &config)?;
+    remote.upload(data_dir, "update.sh", UPDATE_SCRIPT, "755")?;
+    let flag = if enabled { "--install" } else { "--remove" };
+    remote.run(&format!("bash {REMOTE_DIR}/update.sh {flag}"))?;
+    config.auto_update = enabled;
+    write_config(data_dir, &config)?;
+    server_updates_with(data_dir, &mut config, &remote)
+}
+
+/// Reads the running version and the last automatic update from the server, and keeps the saved version and
+/// auto-update setting in step with what the server says.
+pub fn server_updates(data_dir: &Path) -> Result<ServerUpdates, String> {
+    let mut config = ensure_config(data_dir)?;
+    if !config.installed {
+        return Ok(ServerUpdates::default());
+    }
+    let remote = Remote::open(data_dir, &config)?;
+    // Installs from before auto-update have no update.sh yet.
+    remote.upload(data_dir, "update.sh", UPDATE_SCRIPT, "755")?;
+    server_updates_with(data_dir, &mut config, &remote)
+}
+
+fn server_updates_with(
+    data_dir: &Path,
+    config: &mut TicketRunnerConfig,
+    remote: &Remote,
+) -> Result<ServerUpdates, String> {
+    let printed = remote.read(&format!("bash {REMOTE_DIR}/update.sh --status"))?;
+    let status = parse_server_updates(&printed)?;
+    if (!status.version.is_empty() && status.version != config.version) || status.auto_update != config.auto_update {
+        if !status.version.is_empty() {
+            config.version = status.version.clone();
+        }
+        config.auto_update = status.auto_update;
+        write_config(data_dir, config)?;
+    }
+    Ok(status)
+}
+
+/// The last line that is a JSON object: apt or sudo may print other lines first.
+fn parse_server_updates(printed: &str) -> Result<ServerUpdates, String> {
+    printed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with('{'))
+        .and_then(|line| serde_json::from_str(line).ok())
+        .ok_or_else(|| "The server did not say which version it runs.".to_string())
 }
 
 /// Fails with "port-busy" when something other than an earlier Buho install listens on 80, 443 or 8000.
@@ -669,13 +757,18 @@ pub fn install_https(data_dir: &Path, report: &mut dyn FnMut(String)) -> Result<
     deploy::normalize_domain(&config.domain)?;
     let remote = Remote::open(data_dir, &config)?;
     report("Checking that your domain points at the computer.".into());
-    apply_https(data_dir, &config, &remote)?;
+    apply_https(data_dir, &config, &remote, report)?;
     config.https_ready = true;
     write_config(data_dir, &config)?;
     Ok(config)
 }
 
-fn apply_https(data_dir: &Path, config: &TicketRunnerConfig, remote: &Remote) -> Result<(), String> {
+fn apply_https(
+    data_dir: &Path,
+    config: &TicketRunnerConfig,
+    remote: &Remote,
+    report: &mut dyn FnMut(String),
+) -> Result<(), String> {
     let host = app_host(&config.domain);
     if !deploy::host_points_at(&host, &config.public_ip) {
         return Err(format!(
@@ -683,6 +776,15 @@ fn apply_https(data_dir: &Path, config: &TicketRunnerConfig, remote: &Remote) ->
             config.public_ip
         ));
     }
+    report("Checking that ports 80 and 443 are open.".into());
+    let blocked: Vec<u16> = [80, 443]
+        .into_iter()
+        .filter(|port| port_blocked(&config.public_ip, *port))
+        .collect();
+    if !blocked.is_empty() {
+        return Err(blocked_ports_message(&blocked));
+    }
+    report("Getting a certificate from Let's Encrypt. This takes a minute or two.".into());
     remote.upload(data_dir, "https.sh", HTTPS_SCRIPT, "755")?;
     // Let's Encrypt's expiry notices go to the Fourss sign-in email when there is one.
     let email = deploy::ensure_config(data_dir)
@@ -694,6 +796,119 @@ fn apply_https(data_dir: &Path, config: &TicketRunnerConfig, remote: &Remote) ->
         deploy::shell_quote(&config.public_ip),
         deploy::shell_quote(email.trim()),
     ))
+}
+
+/// One line of the "what is still missing" list under the domain.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainCheck {
+    pub ok: bool,
+    pub label: String,
+    /// What to do when not ok; empty when ok.
+    pub fix: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainChecks {
+    pub checks: Vec<DomainCheck>,
+    /// Everything is in place: HTTPS can be turned on.
+    pub ready: bool,
+}
+
+/// Checks from this computer what HTTPS needs: the A record, and ports 80 and 443 open to the internet.
+/// Runs the three checks side by side; a blocked port takes up to ten seconds to tell.
+pub fn domain_checks(data_dir: &Path) -> Result<DomainChecks, String> {
+    let config = ensure_config(data_dir)?;
+    if config.domain.is_empty() || config.public_ip.is_empty() {
+        return Ok(DomainChecks { checks: Vec::new(), ready: false });
+    }
+    let host = app_host(&config.domain);
+    let ip = config.public_ip.clone();
+    let ports: Vec<_> = [80u16, 443]
+        .into_iter()
+        .map(|port| {
+            let ip = ip.clone();
+            (port, std::thread::spawn(move || port_blocked(&ip, port)))
+        })
+        .collect();
+    let found = resolve_ips(&host);
+    let mut checks = vec![dns_check(&host, &config.domain, &ip, &found)];
+    for (port, handle) in ports {
+        let blocked = handle.join().unwrap_or(true);
+        checks.push(port_check(port, blocked));
+    }
+    let ready = checks.iter().all(|check| check.ok);
+    Ok(DomainChecks { checks, ready })
+}
+
+fn resolve_ips(host: &str) -> Vec<String> {
+    use std::net::ToSocketAddrs;
+    let mut ips: Vec<String> = (host, 443)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|addr| addr.ip().to_string()).collect())
+        .unwrap_or_default();
+    ips.sort();
+    ips.dedup();
+    ips
+}
+
+fn dns_check(host: &str, domain: &str, ip: &str, found: &[String]) -> DomainCheck {
+    let label = format!("{host} points at {ip}");
+    let fix = if found.iter().any(|f| f == ip) {
+        String::new()
+    } else if found.is_empty() {
+        format!(
+            "Add an A record where you manage {domain}: name {HOST_LABEL}, value {ip}. \
+             A new record can take a few minutes to show up."
+        )
+    } else {
+        format!(
+            "{host} points at {} now. Change its A record to {ip}, and remove any other A or AAAA \
+             record for {HOST_LABEL}.",
+            found.join(", ")
+        )
+    };
+    DomainCheck { ok: fix.is_empty(), label, fix }
+}
+
+fn port_check(port: u16, blocked: bool) -> DomainCheck {
+    let name = if port == 443 { "HTTPS" } else { "HTTP" };
+    DomainCheck {
+        ok: !blocked,
+        label: format!("Port {port} ({name}) is open to the internet"),
+        fix: if blocked {
+            format!(
+                "Allow incoming TCP on port {port} from anywhere in your provider's firewall. On AWS that \
+                 is the instance's security group: add an inbound rule for {name}."
+            )
+        } else {
+            String::new()
+        },
+    }
+}
+
+/// True when a firewall in front of the computer drops connections to the port. A refused
+/// connection means the port is reachable and only nothing listens yet, which is fine before setup.
+fn port_blocked(ip: &str, port: u16) -> bool {
+    let Ok(address) = format!("{ip}:{port}").parse::<SocketAddr>() else {
+        return false;
+    };
+    // Two tries, so one lost packet does not count as a firewall.
+    (0..2).all(|_| match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+        Ok(_) => false,
+        Err(err) => err.kind() != ErrorKind::ConnectionRefused,
+    })
+}
+
+fn blocked_ports_message(ports: &[u16]) -> String {
+    let list = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(" and ");
+    let noun = if ports.len() == 1 { "port" } else { "ports" };
+    format!(
+        "The firewall in front of your computer blocks {noun} {list}. Allow incoming TCP on ports 80 and 443 \
+         from anywhere (on AWS: the instance's security group, inbound rules HTTP and HTTPS; on other hosts: \
+         the cloud firewall), then choose The row is in place again."
+    )
 }
 
 /// Deletes the droplet. The settings, passwords and GitHub values stay, so Deploy makes a fresh one.
@@ -739,6 +954,9 @@ fn forget_own_server(data_dir: &Path, mut config: TicketRunnerConfig) -> Result<
 /// User-facing text for a failed deploy or HTTPS step.
 pub fn plain_failure(message: &str) -> String {
     let lower = message.to_lowercase();
+    if lower.contains("https-not-answering") {
+        return "HTTPS is set up on the computer, but it does not answer. Check that nothing else on it uses port 443, then try again.".into();
+    }
     if lower.contains("https-setup") {
         return "We could not secure the domain. Check that the name points at this computer, then try again."
             .into();
@@ -983,6 +1201,53 @@ mod tests {
     }
 
     #[test]
+    fn domain_checks_say_what_to_fix() {
+        let ip = "203.0.113.20";
+        let host = "tickets.example.com";
+        assert!(dns_check(host, "example.com", ip, &[ip.into()]).ok);
+        let missing = dns_check(host, "example.com", ip, &[]);
+        assert!(!missing.ok && missing.fix.contains("name tickets, value 203.0.113.20"), "{}", missing.fix);
+        let wrong = dns_check(host, "example.com", ip, &["198.51.100.1".into()]);
+        assert!(!wrong.ok && wrong.fix.contains("points at 198.51.100.1 now"), "{}", wrong.fix);
+        let blocked = port_check(443, true);
+        assert!(!blocked.ok && blocked.fix.contains("security group"));
+        assert!(port_check(80, false).ok && port_check(80, false).fix.is_empty());
+    }
+
+    #[test]
+    fn server_update_status_is_read_from_the_last_json_line() {
+        let printed = "Reading package lists...\n{\"version\": \"0.1.7\", \"autoUpdate\": true, \"result\": \"updated\", \
+             \"detail\": \"Updated from 0.1.6 to 0.1.7.\", \"checkedAt\": \"2026-12-19T15:00:00Z\", \
+             \"updatedAt\": \"2026-12-19T15:00:00Z\"}\n";
+        let status = parse_server_updates(printed).unwrap();
+        assert_eq!(status.version, "0.1.7");
+        assert!(status.auto_update);
+        assert_eq!(status.result, "updated");
+        assert!(parse_server_updates("nothing here").is_err());
+    }
+
+    #[test]
+    fn auto_update_is_off_unless_turned_on() {
+        let config: TicketRunnerConfig = serde_json::from_str("{}").unwrap();
+        assert!(!config.auto_update);
+    }
+
+    #[test]
+    fn blocked_ports_are_named_with_where_to_open_them() {
+        let one = blocked_ports_message(&[443]);
+        assert!(one.contains("blocks port 443.") && one.contains("security group"), "{one}");
+        assert!(blocked_ports_message(&[80, 443]).contains("blocks ports 80 and 443."));
+    }
+
+    #[test]
+    fn a_refused_port_is_open_not_blocked() {
+        // Bind and drop: the port is now closed on this machine, so connecting is refused at once.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(!port_blocked("127.0.0.1", port));
+        assert!(!port_blocked("not-an-ip", 443));
+    }
+
+    #[test]
     fn domain_is_the_users_domain_not_the_tickets_host() {
         let dir = std::env::temp_dir().join(format!(
             "buho-tr-{}-{}",
@@ -993,7 +1258,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(save_domain(&dir, "tickets.example.com").is_err());
+        assert_eq!(save_domain(&dir, "https://tickets.example.com/").unwrap().domain, "example.com");
         let saved = save_domain(&dir, "Example.com.").unwrap();
         assert_eq!(saved.domain, "example.com");
         assert_eq!(app_host(&saved.domain), "tickets.example.com");

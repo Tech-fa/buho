@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { logError } from "../log";
+import { mountSections, setSectionState, type SectionState } from "./sections";
 import { TOKEN_URL, type RegionChoice } from "./types";
 
 const GITHUB_OAUTH_NEW_URL = "https://github.com/settings/applications/new";
@@ -37,6 +38,17 @@ type TicketRunnerView = {
   hasGithubWebhookSecret: boolean;
   oauthCallbackUrl: string;
   webhookUrl: string;
+  autoUpdate: boolean;
+};
+
+/** What the server says about its updates (update.sh --status). */
+type ServerUpdates = {
+  version: string;
+  autoUpdate: boolean;
+  result: "" | "up-to-date" | "updated" | "rolled-back" | "failed";
+  detail: string;
+  checkedAt: string;
+  updatedAt: string;
 };
 
 /** A missing field keeps the saved value; "" clears it. */
@@ -61,6 +73,18 @@ let tokenEditorOpen = false;
 let chosenPemPath = "";
 let chosenSshKeyPath = "";
 
+type DomainChecks = { checks: { ok: boolean; label: string; fix: string }[]; ready: boolean };
+let domainChecks: DomainChecks | null = null;
+let domainChecksFor = "";
+let domainChecking = false;
+let domainCheckTried = "";
+
+let updates: ServerUpdates | null = null;
+let updatesFor = "";
+let updatesLoading = false;
+let updatesError = "";
+let lastRunning = false;
+
 function text(id: string, value: string): void {
   const node = $(id);
   if (node) node.textContent = value;
@@ -70,14 +94,51 @@ function setError(id: string, error: unknown): void {
   text(id, error ? String(error) : "");
 }
 
-function savedOrNot(saved: boolean, what: string): string {
-  return saved ? `${what} saved.` : `No ${what.toLowerCase()} yet.`;
+/**
+ * Puts the saved value in a box only when the saved value changed. Redraws happen often (status
+ * events, the domain check every 30 seconds, every click), and refilling on each one wiped what
+ * someone had typed in a box they had moved away from but not saved yet.
+ */
+function showSaved(box: HTMLInputElement, saved: string): void {
+  if (box.dataset.saved === saved) return;
+  box.dataset.saved = saved;
+  if (document.activeElement !== box) box.value = saved;
+}
+
+/** "Saved." when nothing is missing, "Not set up." when all is, else what is still missing. */
+function partsState(parts: [string, boolean][]): string {
+  const missing = parts.filter(([, have]) => !have).map(([name]) => name);
+  if (missing.length === 0) return "Saved.";
+  if (missing.length === parts.length) return "Not set up.";
+  return `Saved. Still missing: ${missing.join(", ")}.`;
 }
 
 function render(next: TicketRunnerView): void {
   view = next;
   const working = next.running || busy;
   const ownServer = next.host === "server";
+  const step = (id: string, done: boolean, otherwise: SectionState = "todo") =>
+    setSectionState(document.getElementById(id), done ? "done" : otherwise);
+  const hasServerLogin = ownServer && next.publicIp !== "" && next.hasSshKey;
+  step("tr-host-panel", next.installed || hasServerLogin || next.dropletId !== 0 || (!ownServer && next.hasDigitalOceanToken));
+  step("tr-token-panel", next.hasDigitalOceanToken);
+  step(
+    "tr-oauth-panel",
+    next.githubClientId !== "" && next.hasGithubClientSecret,
+    next.githubClientId || next.hasGithubClientSecret ? "todo" : "optional",
+  );
+  step(
+    "tr-app-panel",
+    next.githubAppId !== "" && next.githubAppSlug !== "" && next.hasGithubAppPrivateKey && next.hasGithubWebhookSecret,
+    // Half saved is unfinished work, not "optional".
+    next.githubAppId || next.githubAppSlug || next.hasGithubAppPrivateKey || next.hasGithubWebhookSecret
+      ? "todo"
+      : "optional",
+  );
+  step("tr-deploy-panel", next.installed);
+  step("tr-finished", false, "info");
+  // Optional until a domain is typed; then it is unfinished work until HTTPS is on.
+  step("tr-domain-panel", next.httpsReady, next.domain ? "todo" : "optional");
 
   // Where it runs
   const hostLocked = working || next.dropletId !== 0 || (ownServer && next.publicIp !== "");
@@ -123,10 +184,12 @@ function render(next: TicketRunnerView): void {
   $<HTMLButtonElement>("tr-edit-token").hidden = !next.hasDigitalOceanToken || tokenEditorOpen;
 
   // GitHub sign-in
-  const oauthReady = next.githubClientId !== "" && next.hasGithubClientSecret;
   text(
     "tr-oauth-state",
-    oauthReady ? `Saved${next.adminGithubLogins ? ` · admins: ${next.adminGithubLogins}` : ""}.` : "Not set up.",
+    partsState([
+      ["client ID", next.githubClientId !== ""],
+      ["client secret", next.hasGithubClientSecret],
+    ]),
   );
   text(
     "tr-callback-hint",
@@ -135,20 +198,22 @@ function render(next: TicketRunnerView): void {
       : "The callback URL appears here after you create ticket runner (or add your domain).",
   );
   const clientId = $<HTMLInputElement>("tr-client-id");
-  if (document.activeElement !== clientId) clientId.value = next.githubClientId;
+  showSaved(clientId, next.githubClientId);
   const logins = $<HTMLInputElement>("tr-admin-logins");
-  if (document.activeElement !== logins) logins.value = next.adminGithubLogins;
+  showSaved(logins, next.adminGithubLogins);
   $<HTMLInputElement>("tr-client-secret").placeholder = next.hasGithubClientSecret
     ? "Saved. Leave empty to keep it"
     : "Paste the client secret";
 
   // GitHub App
-  const appReady = next.githubAppId !== "" && next.hasGithubAppPrivateKey;
   text(
     "tr-app-state",
-    appReady
-      ? `Saved${next.hasGithubWebhookSecret ? "" : " · no webhook secret"}.`
-      : savedOrNot(false, "GitHub App"),
+    partsState([
+      ["App ID", next.githubAppId !== ""],
+      ["slug", next.githubAppSlug !== ""],
+      ["private key", next.hasGithubAppPrivateKey],
+      ["webhook secret", next.hasGithubWebhookSecret],
+    ]),
   );
   text(
     "tr-webhook-hint",
@@ -157,9 +222,9 @@ function render(next: TicketRunnerView): void {
       : "The webhook URL appears here after you create ticket runner (or add your domain).",
   );
   const appId = $<HTMLInputElement>("tr-app-id");
-  if (document.activeElement !== appId) appId.value = next.githubAppId;
+  showSaved(appId, next.githubAppId);
   const slug = $<HTMLInputElement>("tr-app-slug");
-  if (document.activeElement !== slug) slug.value = next.githubAppSlug;
+  showSaved(slug, next.githubAppSlug);
   $<HTMLTextAreaElement>("tr-app-key").placeholder = next.hasGithubAppPrivateKey
     ? "Saved. Leave empty to keep it, or paste or choose a new .pem"
     : "Paste the .pem file, or choose it below";
@@ -198,6 +263,8 @@ function render(next: TicketRunnerView): void {
   $("tr-error").hidden = !failed;
   text("tr-error-text", failed ? next.status : "");
 
+  renderUpdates(next, working);
+
   // Sign-in details
   $("tr-finished").hidden = !next.installed;
   text("tr-url", next.appUrl);
@@ -211,7 +278,7 @@ function render(next: TicketRunnerView): void {
   // Domain
   $("tr-domain-panel").hidden = !next.installed;
   const domain = $<HTMLInputElement>("tr-domain");
-  if (document.activeElement !== domain) domain.value = next.domain;
+  showSaved(domain, next.domain);
   $("tr-domain-instructions").hidden = next.domain === "";
   text("tr-dns-name", next.appHost ? next.appHost.slice(0, next.appHost.length - next.domain.length - 1) : "tickets");
   text("tr-dns-value", next.publicIp);
@@ -223,7 +290,150 @@ function render(next: TicketRunnerView): void {
         ? `Add an A record for ${next.appHost} pointing at ${next.publicIp}.`
         : "",
   );
-  $<HTMLButtonElement>("tr-enable-https").disabled = working;
+  renderDomainChecks(next, working);
+}
+
+function domainKey(next: TicketRunnerView): string {
+  return `${next.domain}|${next.publicIp}`;
+}
+
+function renderDomainChecks(next: TicketRunnerView, working: boolean): void {
+  const wanted = next.installed && next.domain !== "" && !next.httpsReady;
+  // A new domain (or server) gets checked right away; later checks come from the timer or the button.
+  if (wanted && !working && domainCheckTried !== domainKey(next)) queueMicrotask(() => void checkDomain());
+  $("tr-domain-checklist").hidden = !wanted;
+  $("tr-recheck-domain").hidden = !wanted;
+  const current = domainChecks && domainChecksFor === domainKey(next) ? domainChecks : null;
+  const list = $("tr-domain-checks");
+  list.replaceChildren(
+    ...(current?.checks ?? []).map((check) => {
+      const item = document.createElement("li");
+      item.className = check.ok ? "ok" : "missing";
+      const mark = document.createElement("span");
+      mark.className = "mark";
+      mark.textContent = check.ok ? "✓" : "✗";
+      const label = document.createElement("span");
+      label.className = "label";
+      label.textContent = check.label;
+      item.append(mark, label);
+      if (!check.ok && check.fix) {
+        const fix = document.createElement("span");
+        fix.className = "fix hint";
+        fix.textContent = check.fix;
+        item.append(fix);
+      }
+      return item;
+    }),
+  );
+  text(
+    "tr-domain-checks-state",
+    domainChecking
+      ? "Checking…"
+      : current
+        ? current.ready
+          ? "Everything is in place."
+          : "Buho checks again every 30 seconds, or choose Check again."
+        : "",
+  );
+  const enable = $<HTMLButtonElement>("tr-enable-https");
+  enable.hidden = next.httpsReady;
+  enable.disabled = working || !current?.ready;
+  $<HTMLButtonElement>("tr-recheck-domain").disabled = working || domainChecking;
+}
+
+async function checkDomain(): Promise<void> {
+  const current = view;
+  if (domainChecking || !current || !current.installed || current.domain === "" || current.httpsReady) return;
+  domainChecking = true;
+  domainCheckTried = domainKey(current);
+  render(current);
+  try {
+    const result = await invoke<DomainChecks>("check_ticket_runner_domain");
+    domainChecks = result;
+    domainChecksFor = domainKey(current);
+  } catch (error) {
+    logError("check ticket runner domain", error);
+  } finally {
+    domainChecking = false;
+    if (view) render(view);
+  }
+}
+
+function updatesKey(next: TicketRunnerView): string {
+  return `${next.publicIp}|${next.installed}`;
+}
+
+function when(iso: string): string {
+  const date = new Date(iso);
+  return iso && !Number.isNaN(date.getTime()) ? date.toLocaleString() : "";
+}
+
+function updatesText(current: ServerUpdates): string {
+  const running = current.version ? `Running version ${current.version}.` : "";
+  if (!current.autoUpdate) return `${running} Updates only when you choose Update ticket runner.`.trim();
+  switch (current.result) {
+    case "updated":
+      return `${running} ${current.detail} (${when(current.updatedAt)})`.trim();
+    case "up-to-date":
+      return `${running} Up to date, last checked ${when(current.checkedAt)}.`.trim();
+    case "":
+      return `${running} The first check runs within 15 minutes.`.trim();
+    default:
+      return running;
+  }
+}
+
+/** The timer runs every 15 minutes: no check for 40 means it stopped. */
+function stalled(current: ServerUpdates): boolean {
+  const checked = new Date(current.checkedAt).getTime();
+  return current.autoUpdate && current.checkedAt !== "" && !Number.isNaN(checked) && Date.now() - checked > 40 * 60 * 1000;
+}
+
+function renderUpdates(next: TicketRunnerView, working: boolean): void {
+  $("tr-updates").hidden = !next.installed;
+  if (!next.installed) return;
+  // A deploy that just finished may have changed the version: ask again.
+  if (lastRunning && !next.running) updatesFor = "";
+  lastRunning = next.running;
+  if (!next.running && !updatesLoading && updatesFor !== updatesKey(next)) {
+    queueMicrotask(() => void loadUpdates());
+  }
+  const box = $<HTMLInputElement>("tr-auto-update");
+  box.checked = updates?.autoUpdate ?? next.autoUpdate;
+  box.disabled = working || updatesLoading;
+  text("tr-updates-state", updatesLoading ? "Asking the server…" : updates ? updatesText(updates) : "");
+  const failed = !!updates && (updates.result === "failed" || updates.result === "rolled-back") && updates.autoUpdate;
+  const problem = failed && updates
+    ? `Last automatic update (${when(updates.checkedAt)}): ${updates.detail}`
+    : updates && stalled(updates)
+      ? `The server has not checked for updates since ${when(updates.checkedAt)}. Choose Update ticket runner to restart its checks.`
+      : "";
+  setError("tr-updates-error", updatesError || problem);
+}
+
+async function loadUpdates(change?: boolean): Promise<void> {
+  const current = view;
+  if (updatesLoading || !current?.installed || current.running) return;
+  updatesLoading = true;
+  updatesFor = updatesKey(current);
+  updatesError = "";
+  render(current);
+  try {
+    updates =
+      change === undefined
+        ? await invoke<ServerUpdates>("ticket_runner_updates")
+        : await invoke<ServerUpdates>("set_ticket_runner_auto_update", { enabled: change });
+  } catch (error) {
+    logError("ticket runner updates", error);
+    updatesError = String(error);
+  } finally {
+    updatesLoading = false;
+    if (view) render(view);
+  }
+  // The server may have updated itself: the version under Server comes from the saved state.
+  if (updates?.version && view && updates.version !== view.version) {
+    await refreshTicketRunner().catch((error: unknown) => logError("ticket runner", error));
+  }
 }
 
 export async function refreshTicketRunner(): Promise<void> {
@@ -279,6 +489,7 @@ async function guarded(action: () => Promise<void>): Promise<void> {
 }
 
 export function mountTicketRunner(): void {
+  mountSections($("view-ticket-runner"));
   $("tr-create-token").addEventListener("click", () => void invoke("open_external", { url: TOKEN_URL }));
   $("tr-create-oauth").addEventListener("click", () => void invoke("open_external", { url: GITHUB_OAUTH_NEW_URL }));
   $("tr-create-app").addEventListener("click", () => void invoke("open_external", { url: GITHUB_APP_NEW_URL }));
@@ -487,6 +698,28 @@ export function mountTicketRunner(): void {
   void listen("ticket-runner-status", () => {
     void refreshTicketRunner().catch((error: unknown) => logError("ticket runner", error));
   }).catch((error: unknown) => logError("ticket runner", error));
+
+  $("tr-recheck-domain").addEventListener("click", () => void checkDomain());
+  $<HTMLInputElement>("tr-auto-update").addEventListener("change", (event) => {
+    void loadUpdates((event.target as HTMLInputElement).checked);
+  });
+  // The server may update itself while Buho is open: ask again every 15 minutes, and when Buho comes back to
+  // the front (at most once a minute).
+  const askAgain = () => {
+    if (view?.installed && !view.running) updatesFor = "";
+    if (view) render(view);
+  };
+  window.setInterval(askAgain, 15 * 60 * 1000);
+  let lastFocusAsk = 0;
+  window.addEventListener("focus", () => {
+    if (Date.now() - lastFocusAsk < 60 * 1000) return;
+    lastFocusAsk = Date.now();
+    askAgain();
+  });
+  // Recheck the domain while it still has something missing, so the list turns green on its own.
+  window.setInterval(() => {
+    if (view && !view.running && !busy && !$("tr-domain-checklist").hidden) void checkDomain();
+  }, 30000);
 
   // While a deploy runs, poll as well: the status event can arrive before the page listens.
   window.setInterval(() => {

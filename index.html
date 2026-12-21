@@ -30,7 +30,7 @@
         <p id="summary"></p>
       </header>
 
-      <section class="panel resource" id="host-panel">
+      <section class="panel resource" id="host-panel" data-nav-title="Where it runs">
         <div class="resource-head">
           <h2>Where the app runs</h2>
           <p id="host-state" class="hint"></p>
@@ -54,7 +54,7 @@
         </div>
       </section>
 
-      <section class="panel resource" id="token-panel">
+      <section class="panel resource" id="token-panel" data-nav-title="DigitalOcean key">
         <div class="resource-head">
           <h2>DigitalOcean key</h2>
           <p id="token-state" class="hint"></p>
@@ -79,7 +79,7 @@
         <p id="token-error" class="error" role="alert"></p>
       </section>
 
-      <section class="panel resource" id="server-panel" hidden>
+      <section class="panel resource" id="server-panel" data-nav-title="Your computer" hidden>
         <div class="resource-head">
           <h2>Your computer</h2>
           <p id="server-state" class="hint"></p>
@@ -106,7 +106,7 @@
         <p id="server-error" class="error" role="alert"></p>
       </section>
 
-      <section class="panel resource">
+      <section class="panel resource" id="resend-panel">
         <div class="resource-head">
           <h2>Email key</h2>
           <p id="resend-state" class="hint"></p>
@@ -127,7 +127,7 @@
         <p id="resend-error" class="error" role="alert"></p>
       </section>
 
-      <section class="panel resource">
+      <section class="panel resource" id="from-email-panel">
         <div class="resource-head">
           <h2>Sending address</h2>
           <p id="from-email-state" class="hint"></p>
@@ -147,7 +147,7 @@
         <p id="from-email-error" class="error" role="alert"></p>
       </section>
 
-      <section class="panel resource">
+      <section class="panel resource" id="admin-email-panel">
         <div class="resource-head">
           <h2>Sign-in email</h2>
           <p id="admin-email-state" class="hint"></p>
@@ -167,7 +167,7 @@
         <p id="admin-email-error" class="error" role="alert"></p>
       </section>
 
-      <section class="panel resource">
+      <section class="panel resource" id="droplet-panel" data-nav-title="Install">
         <div class="resource-head">
           <h2>Where your app runs</h2>
           <p id="droplet-state" class="hint"></p>
@@ -197,7 +197,7 @@
         </div>
       </section>
 
-      <section class="panel" id="finished" hidden>
+      <section class="panel" id="finished" data-nav-title="Sign-in and backups" data-locked="After install" hidden>
         <h2>Your app is ready</h2>
         <p id="finished-detail"></p>
         <p>Save a copy of your setup in a private place, such as a folder only you use. The copy includes your keys and the sign-in password. Do not email the file, and do not put it in a shared folder.</p>
@@ -216,7 +216,7 @@
         <p id="backup-error" class="error" role="alert"></p>
       </section>
 
-      <section class="panel" id="domain-panel" hidden>
+      <section class="panel" id="domain-panel" data-nav-title="Your domain (HTTPS)" data-locked="After install" hidden>
         <h2>Use your own domain</h2>
         <p>Set up the domain you own, such as example.com, so people can open the app at an address you control. Choose Add domain, add the rows, then tell us the rows are in place.</p>
         <label for="domain">Domain you own</label>
@@ -261,7 +261,7 @@
         </div>
       </section>
 
-      <section class="panel" id="page-panel">
+      <section class="panel" id="page-panel" data-state="info">
         <h2>Open the app</h2>
         <p>The address opens in a Buho tab.</p>
         <div class="actions" id="running-actions" hidden>
@@ -286,7 +286,7 @@
         <p>A ticket board that hands work to your team's coding agents. It runs on a new DigitalOcean computer we create, or on a computer you already have. Every key and password stays on this computer.</p>
       </header>
 
-      <section class="panel resource">
+      <section class="panel resource" id="tr-host-panel" data-nav-title="Where it runs">
         <div class="resource-head">
           <h2>Where should it run?</h2>
           <p id="tr-host-state" class="hint"></p>
@@ -332,7 +332,7 @@
         <p id="tr-token-error" class="error" role="alert"></p>
       </section>
 
-      <section class="panel resource">
+      <section class="panel resource" id="tr-oauth-panel">
         <div class="resource-head">
           <h2>Sign in with GitHub</h2>
           <p id="tr-oauth-state" class="hint"></p>
@@ -355,7 +355,7 @@
         <p id="tr-oauth-error" class="error" role="alert"></p>
       </section>
 
-      <section class="panel resource">
+      <section class="panel resource" id="tr-app-panel">
         <div class="resource-head">
           <h2>GitHub App</h2>
           <p id="tr-app-state" class="hint"></p>
@@ -382,7 +382,7 @@
         <p id="tr-app-error" class="error" role="alert"></p>
       </section>
 
-      <section class="panel resource">
+      <section class="panel resource" id="tr-deploy-panel" data-nav-title="Install">
         <div class="resource-head">
           <h2>Where ticket runner runs</h2>
           <p id="tr-server-state" class="hint"></p>
@@ -397,6 +397,16 @@
           <button id="tr-deploy" class="primary" type="button">Create ticket runner</button>
           <button id="tr-delete" type="button" hidden>Remove this computer</button>
         </div>
+        <div id="tr-updates" hidden>
+          <h2>Updates</h2>
+          <label class="check" for="tr-auto-update">
+            <input id="tr-auto-update" type="checkbox" />
+            Update automatically
+          </label>
+          <p class="hint">The server checks for a new ticket runner every 15 minutes and moves to it on its own, even when Buho is closed. It backs up the database first, and goes back to the version it had if the new one does not start.</p>
+          <p id="tr-updates-state" class="hint"></p>
+          <p id="tr-updates-error" class="error" role="alert"></p>
+        </div>
         <p id="tr-status" class="hint"></p>
         <div id="tr-error" class="error-banner" role="alert" hidden>
           <p id="tr-error-text"></p>
@@ -404,7 +414,7 @@
         </div>
       </section>
 
-      <section class="panel" id="tr-finished" hidden>
+      <section class="panel" id="tr-finished" data-nav-title="Sign-in details" data-locked="After install" hidden>
         <h2>Ticket runner is ready</h2>
         <p id="tr-finished-detail"></p>
         <p>Sign in with this user name and password until GitHub sign-in is set up. Keep the password private.</p>
@@ -421,14 +431,15 @@
         </div>
       </section>
 
-      <section class="panel" id="tr-domain-panel" hidden>
+      <section class="panel" id="tr-domain-panel" data-nav-title="Your domain (HTTPS)" data-locked="After install" hidden>
         <h2>Use your own domain</h2>
-        <p>Recommended: GitHub sign-in and your teammates' agents work best over HTTPS. Type a domain you own, add the row below where you manage that domain, then tell us the row is in place.</p>
+        <p>Recommended: GitHub sign-in and your teammates' agents work best over HTTPS. Type a domain you own and add the row below where you manage that domain. Buho checks what is still missing and turns on HTTPS once everything is in place.</p>
         <label for="tr-domain">Domain you own</label>
         <input id="tr-domain" type="text" spellcheck="false" autocomplete="off" placeholder="example.com" />
         <div class="actions">
           <button id="tr-save-domain" class="primary" type="button">Add domain</button>
         </div>
+        <p id="tr-domain-error" class="error" role="alert"></p>
         <div id="tr-domain-instructions" hidden>
           <table class="dns">
             <thead>
@@ -439,12 +450,17 @@
             </tbody>
           </table>
           <p class="hint" id="tr-https-state"></p>
+          <div id="tr-domain-checklist">
+            <h3>Before HTTPS can be turned on</h3>
+            <ul id="tr-domain-checks" class="checklist"></ul>
+            <p class="hint" id="tr-domain-checks-state"></p>
+          </div>
           <p class="hint">After HTTPS is on, update the callback URL in your GitHub OAuth app and the webhook URL in your GitHub App to the new https addresses above.</p>
           <div class="actions">
-            <button id="tr-enable-https" class="primary" type="button">The row is in place</button>
+            <button id="tr-enable-https" class="primary" type="button">Turn on HTTPS</button>
+            <button id="tr-recheck-domain" type="button">Check again</button>
           </div>
         </div>
-        <p id="tr-domain-error" class="error" role="alert"></p>
       </section>
     </main>
       </div>

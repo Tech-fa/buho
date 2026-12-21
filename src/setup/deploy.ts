@@ -3,6 +3,7 @@ import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import { openFourssWorkspace } from "../chrome/shell";
 import { FOURSS_INSTANCE_ID } from "../contracts/catalog";
 import { logError } from "../log";
+import { mountSections, setSectionState, type SectionState } from "./sections";
 import { DROPLET_SIZE, RESEND_URL, TOKEN_URL, type AppUpdate, type Deployment, type RegionChoice, type ReleaseVersions } from "./types";
 
 const DEFAULT_FROM_EMAIL = "notifications@resend.dev";
@@ -268,6 +269,18 @@ function renderDeployment(next: Deployment): void {
   const ownServer = next.host === "server";
   const hasServerLogin = ownServer && next.publicIp.length > 0 && next.hasSshKey && next.sshUser.length > 0;
   const ready = next.installed && !next.running;
+  const step = (id: string, done: boolean, otherwise: SectionState = "todo") =>
+    setSectionState(document.getElementById(id), done ? "done" : otherwise);
+  step("host-panel", next.installed || hasServerLogin || (!ownServer && hasToken));
+  step("token-panel", hasToken);
+  step("server-panel", hasServerLogin);
+  step("resend-panel", hasResend);
+  step("from-email-panel", hasSendingAddress);
+  step("admin-email-panel", hasSignInEmail);
+  step("droplet-panel", next.installed);
+  step("finished", false, "info");
+  // Optional until a domain is typed; then it is unfinished work until HTTPS is on.
+  step("domain-panel", next.httpsReady === true, next.domain ? "todo" : "optional");
   if (!hasToken && !ownServer) {
     tokenEditorOpen = true;
   }
@@ -652,6 +665,7 @@ async function openPage(raw: string): Promise<void> {
 }
 
 export function mountDeploy(): void {
+  mountSections(document.getElementById("view-setup") as HTMLElement);
   pageForm.addEventListener("submit", (event) => {
     event.preventDefault();
     void openPage(pageUrl.value);

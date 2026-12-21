@@ -371,3 +371,213 @@ footer {
 #add-row {
   margin-bottom: 0.75rem;
 }
+
+.checklist {
+  margin: 0.5rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.checklist li {
+  display: grid;
+  grid-template-columns: 1.4rem 1fr;
+  gap: 0.15rem 0.4rem;
+  padding: 0.4rem 0;
+  border-bottom: 1px solid var(--color-base-200);
+}
+
+.checklist li:last-child {
+  border-bottom: 0;
+}
+
+.checklist .mark {
+  font-weight: 800;
+}
+
+.checklist .ok .mark {
+  color: var(--color-success, #1a7f37);
+}
+
+.checklist .missing .mark,
+.checklist .missing .label {
+  color: var(--color-error);
+}
+
+.checklist .label {
+  font-weight: 700;
+}
+
+.checklist .fix {
+  grid-column: 2;
+  font-size: 0.9rem;
+}
+
+/* Setup pages: steps on the side, one section at a time. */
+.setup-layout {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: 16rem minmax(0, 1fr);
+  min-height: 0;
+}
+
+.setup-nav {
+  overflow: auto;
+  padding: 1.5rem 0.75rem;
+  border-right: 1px solid var(--color-base-200);
+  background: var(--color-base-100);
+}
+
+.setup-nav .eyebrow {
+  margin: 0 0.5rem 0.6rem;
+}
+
+.setup-nav ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.setup-nav button {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  width: 100%;
+  margin: 0 0 0.2rem;
+  padding: 0.55rem 0.6rem;
+  border: 0;
+  border-radius: 0.6rem;
+  background: transparent;
+  box-shadow: none;
+  color: var(--color-base-800);
+  text-align: left;
+  cursor: pointer;
+}
+
+.setup-nav button:hover:not(:disabled) {
+  background: var(--color-base-200);
+}
+
+.setup-nav button.current {
+  background: var(--color-base);
+  box-shadow: 0 1px 2px rgb(17 24 39 / 0.08);
+}
+
+.setup-nav button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.step-mark {
+  display: inline-grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 1.35rem;
+  height: 1.35rem;
+  border: 2px solid var(--color-base-300, #cbd5e1);
+  border-radius: 50%;
+  font-size: 0.75rem;
+  font-weight: 800;
+}
+
+.setup-nav .done .step-mark {
+  border-color: var(--color-success, #1a7f37);
+  background: var(--color-success, #1a7f37);
+  color: #fff;
+}
+
+.setup-nav .todo .step-mark {
+  border-color: var(--color-primary);
+}
+
+.setup-nav .optional .step-mark {
+  border-style: dashed;
+}
+
+.setup-nav .problem .step-mark {
+  border-color: var(--color-error);
+  background: var(--color-error);
+  color: #fff;
+}
+
+.setup-nav .info .step-mark {
+  width: 0.5rem;
+  height: 0.5rem;
+  margin: 0 0.43rem;
+  border: 0;
+  background: var(--color-base-300, #cbd5e1);
+}
+
+.step-words {
+  display: grid;
+  min-width: 0;
+}
+
+.step-title {
+  overflow: hidden;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.step-note {
+  color: var(--color-base-500);
+  font-size: 0.78rem;
+}
+
+.step-note:empty {
+  display: none;
+}
+
+.setup-nav .problem .step-note {
+  color: var(--color-error);
+  font-weight: 700;
+}
+
+.setup-nav .done .step-note {
+  color: var(--color-success, #1a7f37);
+}
+
+.setup-scroll {
+  min-height: 0;
+  overflow: auto;
+}
+
+.setup-scroll .setup {
+  width: min(46rem, calc(100% - 3rem));
+}
+
+.section-off {
+  display: none !important;
+}
+
+@media (max-width: 760px) {
+  .setup-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .setup-nav {
+    padding: 0.5rem;
+    border-right: 0;
+    border-bottom: 1px solid var(--color-base-200);
+  }
+
+  .setup-nav .eyebrow {
+    display: none;
+  }
+
+  .setup-nav ol {
+    display: flex;
+    gap: 0.25rem;
+    overflow-x: auto;
+  }
+
+  .setup-nav button {
+    width: auto;
+    margin: 0;
+  }
+
+  .step-note {
+    display: none;
+  }
+}

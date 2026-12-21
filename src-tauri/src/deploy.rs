@@ -1047,6 +1047,27 @@ pub(crate) fn ssh_run(
     ssh_exec(key, known_hosts, user, ip, remote, true)
 }
 
+/// Like ssh_run, but returns what the command printed (stdout).
+pub(crate) fn ssh_read(
+    key: &Path,
+    known_hosts: &Path,
+    user: &str,
+    ip: &str,
+    remote: &str,
+) -> Result<String, String> {
+    let remote = remote_command(user, remote);
+    ssh_destination(user, ip)?;
+    let output = ssh_command(key, known_hosts, user, ip)
+        .arg(remote)
+        .output()
+        .map_err(|err| format!("ssh failed to start: {err}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(format!("Remote command failed: {}", command_output(&output)))
+    }
+}
+
 fn ssh_exec(
     key: &Path,
     known_hosts: &Path,
@@ -1490,13 +1511,31 @@ fn upload_https_script(
 }
 
 pub fn normalize_domain(value: &str) -> Result<String, String> {
-    let domain = value.trim().trim_end_matches('.').to_ascii_lowercase();
-    if domain.is_empty()
-        || domain.len() > 253
-        || domain.parse::<IpAddr>().is_ok()
-        || !domain_labels_ok(&domain)
-    {
+    // Accept a pasted address too: https://example.com/, example.com:443, user@example.com.
+    let mut domain = value.trim().to_ascii_lowercase();
+    if let Some(at) = domain.find("://") {
+        domain = domain[at + 3..].to_string();
+    }
+    if let Some(end) = domain.find(['/', '?', '#']) {
+        domain.truncate(end);
+    }
+    if let Some(at) = domain.rfind('@') {
+        domain = domain[at + 1..].to_string();
+    }
+    if let Some((host, port)) = domain.rsplit_once(':') {
+        if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            domain = host.to_string();
+        }
+    }
+    let domain = domain.trim().trim_end_matches('.').to_string();
+    if domain.is_empty() {
         return Err("Type the domain you own, such as example.com.".into());
+    }
+    if domain.len() > 253 || domain.parse::<IpAddr>().is_ok() || !domain_labels_ok(&domain) {
+        return Err(format!(
+            "\"{}\" is not a domain. Type the domain you own, such as example.com.",
+            value.trim()
+        ));
     }
     if domain.starts_with("4ss-app.") || domain.starts_with("4ss-app-api.") {
         return Err(
@@ -1980,6 +2019,23 @@ pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+
+    #[test]
+    fn domains_can_be_pasted_as_addresses() {
+        for typed in [
+            "example.com",
+            " Example.COM. ",
+            "https://example.com/",
+            "http://example.com:8000/path?x=1",
+            "example.com/",
+        ] {
+            assert_eq!(super::normalize_domain(typed).unwrap(), "example.com", "{typed}");
+        }
+        let bad = super::normalize_domain("not a domain").unwrap_err();
+        assert!(bad.contains("\"not a domain\""), "{bad}");
+        assert!(super::normalize_domain("").is_err());
+        assert!(super::normalize_domain("https://203.0.113.5/").is_err());
+    }
 
     #[test]
     fn remote_paths_allow_both_apps_and_nothing_else() {

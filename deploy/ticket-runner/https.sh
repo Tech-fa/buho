@@ -138,8 +138,11 @@ PY
 nginx -t
 systemctl reload nginx
 
+# Ask nginx on this computer directly: going out to the public IP and back can be blocked by the
+# provider's firewall or not routed at all, which would hang here. Buho checks 443 from outside first.
 for _ in $(seq 1 24); do
-  if curl -fsS "https://${APP_HOST}/api/health" >/dev/null 2>&1; then
+  if curl -fsS --connect-timeout 5 --max-time 15 --resolve "${APP_HOST}:443:127.0.0.1" \
+      "https://${APP_HOST}/api/health" >/dev/null 2>&1; then
     trap - ERR
     echo "https-ready"
     exit 0
@@ -147,5 +150,5 @@ for _ in $(seq 1 24); do
   sleep 5
 done
 
-echo "https://${APP_HOST} did not answer." >&2
+echo "https-not-answering: https://${APP_HOST} did not answer." >&2
 false

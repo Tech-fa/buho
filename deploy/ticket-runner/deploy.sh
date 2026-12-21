@@ -13,6 +13,9 @@ fi
 systemctl enable --now docker
 
 cd /opt/ticket-runner
+# The auto-updater (update.sh) takes the same lock: wait for a running update to finish first.
+exec 9>/opt/ticket-runner/.update.lock
+flock -w 900 9 || { echo "An automatic update is still running. Try again in a few minutes." >&2; exit 1; }
 compose=(docker compose --env-file .env -f docker-compose.yml)
 "${compose[@]}" pull
 "${compose[@]}" up -d --remove-orphans
