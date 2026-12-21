@@ -286,6 +286,14 @@
         <p>A ticket board that hands work to your team's coding agents. It runs on a new DigitalOcean computer we create, or on a computer you already have. Every key and password stays on this computer.</p>
       </header>
 
+      <div id="tr-pending" class="callout warning pending-settings" role="status" hidden>
+        <p>Your server does not have your latest settings yet. Changes to GitHub sign-in, admin GitHub logins or the GitHub App work only after you update the server.</p>
+        <p class="hint">Updating restarts ticket runner. It is unavailable for a minute or two, and agents working right now may see errors until it is back.</p>
+        <div class="actions">
+          <button id="tr-apply-settings" class="primary" type="button">Update the server</button>
+        </div>
+      </div>
+
       <section class="panel resource" id="tr-host-panel" data-nav-title="Where it runs">
         <div class="resource-head">
           <h2>Where should it run?</h2>
@@ -347,7 +355,10 @@
         <input id="tr-client-secret" type="password" spellcheck="false" autocomplete="off" placeholder="Leave empty to keep the saved secret" />
         <label for="tr-admin-logins">Admin GitHub logins</label>
         <input id="tr-admin-logins" type="text" spellcheck="false" autocomplete="off" placeholder="your-github-login, a-teammate" />
-        <p class="hint">These people can create projects and decide who joins.</p>
+        <p class="hint">These people run the whole server: every project, every request to join.</p>
+        <label for="tr-allowed-logins">Who can sign in <span class="hint">optional</span></label>
+        <input id="tr-allowed-logins" type="text" spellcheck="false" autocomplete="off" placeholder="Anyone with a GitHub account" />
+        <p class="hint">GitHub logins, separated by commas. Leave it empty to let anyone with a GitHub account sign in and ask to join. Admins can always sign in.</p>
         <div class="actions">
           <button id="tr-save-oauth" class="primary" type="button">Save GitHub sign-in</button>
           <button id="tr-clear-oauth" type="button">Remove</button>
@@ -392,7 +403,6 @@
           <select id="tr-region"></select>
           <p class="hint">Choose a place close to your team.</p>
         </div>
-        <p class="hint">After you change a GitHub setting, choose Update so the server gets it.</p>
         <div class="actions">
           <button id="tr-deploy" class="primary" type="button">Create ticket runner</button>
           <button id="tr-delete" type="button" hidden>Remove this computer</button>

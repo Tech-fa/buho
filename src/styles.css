@@ -191,6 +191,19 @@ select:focus-visible {
   background: #fef3c7;
 }
 
+.pending-settings {
+  font-weight: 400;
+}
+
+.pending-settings > p:first-child {
+  margin-top: 0;
+  font-weight: 700;
+}
+
+.pending-settings .actions {
+  margin-top: 0.5rem;
+}
+
 .error-banner {
   display: flex;
   align-items: flex-start;

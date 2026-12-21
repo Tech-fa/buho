@@ -59,6 +59,8 @@ pub struct TicketRunnerConfig {
     pub github_client_id: String,
     pub github_client_secret: String,
     pub admin_github_logins: String,
+    /// ALLOWED_GITHUB_LOGINS: who may sign in. Empty: anyone with a GitHub account.
+    pub allowed_github_logins: String,
     pub github_app_id: String,
     pub github_app_slug: String,
     pub github_app_private_key: String,
@@ -68,6 +70,9 @@ pub struct TicketRunnerConfig {
     pub installed: bool,
     /// The server updates itself to each newly published version (update.sh and its systemd timer).
     pub auto_update: bool,
+    /// settings_fingerprint() of the GitHub settings the server last got. Empty: not known (an install from
+    /// before this was kept), so an update is asked for once.
+    pub applied_settings: String,
 }
 
 /// A change from the setup page. A missing field keeps the saved value; an empty string clears it.
@@ -78,6 +83,7 @@ pub struct TicketRunnerInput {
     pub github_client_id: Option<String>,
     pub github_client_secret: Option<String>,
     pub admin_github_logins: Option<String>,
+    pub allowed_github_logins: Option<String>,
     pub github_app_id: Option<String>,
     pub github_app_slug: Option<String>,
     pub github_app_private_key: Option<String>,
@@ -112,6 +118,7 @@ pub struct TicketRunnerView {
     pub github_client_id: String,
     pub has_github_client_secret: bool,
     pub admin_github_logins: String,
+    pub allowed_github_logins: String,
     pub github_app_id: String,
     pub github_app_slug: String,
     pub has_github_app_private_key: bool,
@@ -119,6 +126,8 @@ pub struct TicketRunnerView {
     pub oauth_callback_url: String,
     pub webhook_url: String,
     pub auto_update: bool,
+    /// Installed, and the saved GitHub settings differ from what the server got: Update applies them.
+    pub settings_pending: bool,
 }
 
 /// What the server says about its updates (update.sh --status).
@@ -186,6 +195,9 @@ fn apply_input(config: &mut TicketRunnerConfig, input: TicketRunnerInput) -> Res
     }
     if let Some(value) = input.admin_github_logins {
         config.admin_github_logins = github_logins(&value)?;
+    }
+    if let Some(value) = input.allowed_github_logins {
+        config.allowed_github_logins = github_logins(&value)?;
     }
     if let Some(value) = input.github_app_id {
         let value = value.trim();
@@ -413,6 +425,31 @@ pub fn public_url(config: &TicketRunnerConfig) -> String {
     }
 }
 
+/// A hash of the settings the server reads from its .env and that the page changes (GitHub sign-in, admin
+/// logins, the GitHub App). Nothing secret is kept: only this hash.
+pub fn settings_fingerprint(config: &TicketRunnerConfig) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for value in [
+        &config.github_client_id,
+        &config.github_client_secret,
+        &config.admin_github_logins,
+        &config.allowed_github_logins,
+        &config.github_app_id,
+        &config.github_app_slug,
+        &config.github_app_private_key,
+        &config.github_webhook_secret,
+    ] {
+        hasher.update(value.as_bytes());
+        hasher.update([0u8]);
+    }
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn settings_pending(config: &TicketRunnerConfig) -> bool {
+    config.installed && config.applied_settings != settings_fingerprint(config)
+}
+
 fn quoted(key: &str, value: &str) -> String {
     format!("{key}='{value}'\n")
 }
@@ -436,6 +473,7 @@ pub fn env_file(config: &TicketRunnerConfig) -> String {
         ("GITHUB_CLIENT_ID", config.github_client_id.clone()),
         ("GITHUB_CLIENT_SECRET", config.github_client_secret.clone()),
         ("ADMIN_GITHUB_LOGINS", config.admin_github_logins.clone()),
+        ("ALLOWED_GITHUB_LOGINS", config.allowed_github_logins.clone()),
         ("GITHUB_APP_ID", config.github_app_id.clone()),
         ("GITHUB_APP_SLUG", config.github_app_slug.clone()),
         ("GITHUB_APP_PRIVATE_KEY", config.github_app_private_key.replace('\n', "\\n")),
@@ -479,6 +517,7 @@ pub fn view(
         github_client_id: config.github_client_id.clone(),
         has_github_client_secret: !config.github_client_secret.is_empty(),
         admin_github_logins: config.admin_github_logins.clone(),
+        allowed_github_logins: config.allowed_github_logins.clone(),
         github_app_id: config.github_app_id.clone(),
         github_app_slug: config.github_app_slug.clone(),
         has_github_app_private_key: !config.github_app_private_key.is_empty(),
@@ -489,6 +528,7 @@ pub fn view(
             format!("{url}/api/auth/github/callback")
         },
         webhook_url: if url.is_empty() { String::new() } else { format!("{url}/api/github/webhook") },
+        settings_pending: settings_pending(config),
     }
 }
 
@@ -603,6 +643,7 @@ pub fn provision(data_dir: &Path, report: &mut dyn FnMut(String)) -> Result<Tick
     remote.upload(data_dir, ".env", &env_file(&config), "600")?;
     remote.run(&format!("bash {REMOTE_DIR}/deploy.sh"))?;
     config.installed = true;
+    config.applied_settings = settings_fingerprint(&config);
     write_config(data_dir, &config)?;
     // Keep the updater current; a reinstall keeps auto-update on if it was.
     remote.upload(data_dir, "update.sh", UPDATE_SCRIPT, "755")?;
@@ -1224,6 +1265,37 @@ mod tests {
         assert!(status.auto_update);
         assert_eq!(status.result, "updated");
         assert!(parse_server_updates("nothing here").is_err());
+    }
+
+    #[test]
+    fn the_sign_in_allowlist_reaches_the_server_only_when_set() {
+        let dir = temp_dir("allowlist");
+        assert!(!env_file(&installed()).contains("ALLOWED_GITHUB_LOGINS"));
+        let config = save_input(
+            &dir,
+            TicketRunnerInput { allowed_github_logins: Some("@Alice, bob".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(config.allowed_github_logins, "alice,bob");
+        assert!(env_file(&config).contains("ALLOWED_GITHUB_LOGINS='alice,bob'\n"));
+        let bad = TicketRunnerInput { allowed_github_logins: Some("not a login!".into()), ..Default::default() };
+        assert!(save_input(&dir, bad).is_err());
+    }
+
+    #[test]
+    fn changed_settings_wait_for_an_update() {
+        let mut config = installed();
+        assert!(settings_pending(&config), "unknown from an older install: ask once");
+        config.applied_settings = settings_fingerprint(&config);
+        assert!(!settings_pending(&config));
+        config.admin_github_logins = "alice,bob".into();
+        assert!(settings_pending(&config));
+        config.applied_settings = settings_fingerprint(&config);
+        config.version = "9.9.9".into(); // the server updating itself is not a settings change
+        assert!(!settings_pending(&config));
+        config.installed = false;
+        config.github_app_id = "123".into();
+        assert!(!settings_pending(&config), "nothing to apply before the first install");
     }
 
     #[test]

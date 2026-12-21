@@ -32,6 +32,7 @@ type TicketRunnerView = {
   githubClientId: string;
   hasGithubClientSecret: boolean;
   adminGithubLogins: string;
+  allowedGithubLogins: string;
   githubAppId: string;
   githubAppSlug: string;
   hasGithubAppPrivateKey: boolean;
@@ -39,6 +40,8 @@ type TicketRunnerView = {
   oauthCallbackUrl: string;
   webhookUrl: string;
   autoUpdate: boolean;
+  /** Saved GitHub settings the server does not have yet. */
+  settingsPending: boolean;
 };
 
 /** What the server says about its updates (update.sh --status). */
@@ -57,6 +60,7 @@ type TicketRunnerInput = Partial<{
   githubClientId: string;
   githubClientSecret: string;
   adminGithubLogins: string;
+  allowedGithubLogins: string;
   githubAppId: string;
   githubAppSlug: string;
   githubAppPrivateKey: string;
@@ -135,7 +139,8 @@ function render(next: TicketRunnerView): void {
       ? "todo"
       : "optional",
   );
-  step("tr-deploy-panel", next.installed);
+  // Installed but behind on settings: the update is still to do.
+  step("tr-deploy-panel", next.installed && !next.settingsPending);
   step("tr-finished", false, "info");
   // Optional until a domain is typed; then it is unfinished work until HTTPS is on.
   step("tr-domain-panel", next.httpsReady, next.domain ? "todo" : "optional");
@@ -201,6 +206,7 @@ function render(next: TicketRunnerView): void {
   showSaved(clientId, next.githubClientId);
   const logins = $<HTMLInputElement>("tr-admin-logins");
   showSaved(logins, next.adminGithubLogins);
+  showSaved($<HTMLInputElement>("tr-allowed-logins"), next.allowedGithubLogins);
   $<HTMLInputElement>("tr-client-secret").placeholder = next.hasGithubClientSecret
     ? "Saved. Leave empty to keep it"
     : "Paste the client secret";
@@ -264,6 +270,10 @@ function render(next: TicketRunnerView): void {
   text("tr-error-text", failed ? next.status : "");
 
   renderUpdates(next, working);
+
+  // Saved settings the server does not have yet: say so on every step, with the button that applies them.
+  $("tr-pending").hidden = !next.settingsPending || next.running;
+  $<HTMLButtonElement>("tr-apply-settings").disabled = working;
 
   // Sign-in details
   $("tr-finished").hidden = !next.installed;
@@ -572,6 +582,7 @@ export function mountTicketRunner(): void {
       const input: TicketRunnerInput = {
         githubClientId: $<HTMLInputElement>("tr-client-id").value,
         adminGithubLogins: $<HTMLInputElement>("tr-admin-logins").value,
+        allowedGithubLogins: $<HTMLInputElement>("tr-allowed-logins").value,
       };
       if (secret.value.trim()) input.githubClientSecret = secret.value;
       if (await save(input, "tr-oauth-error")) secret.value = "";
@@ -580,7 +591,10 @@ export function mountTicketRunner(): void {
   $("tr-clear-oauth").addEventListener("click", () =>
     guarded(async () => {
       if (!(await confirm("Remove the saved GitHub sign-in settings?", { title: "Ticket runner" }))) return;
-      await save({ githubClientId: "", githubClientSecret: "", adminGithubLogins: "" }, "tr-oauth-error");
+      await save(
+        { githubClientId: "", githubClientSecret: "", adminGithubLogins: "", allowedGithubLogins: "" },
+        "tr-oauth-error",
+      );
     }),
   );
 
@@ -622,6 +636,22 @@ export function mountTicketRunner(): void {
     }),
   );
 
+  $("tr-apply-settings").addEventListener("click", () =>
+    guarded(async () => {
+      const go = await confirm(
+        "Updating restarts ticket runner. It is unavailable for a minute or two, and agents working right now may see errors until it is back. Update now?",
+        { title: "Update the server", kind: "warning", okLabel: "Update now", cancelLabel: "Not now" },
+      );
+      if (!go) return;
+      try {
+        render(await invoke<TicketRunnerView>("start_ticket_runner_deploy"));
+      } catch (error) {
+        logError("apply ticket runner settings", error);
+        $("tr-error").hidden = false;
+        text("tr-error-text", String(error));
+      }
+    }),
+  );
   $("tr-deploy").addEventListener("click", () =>
     guarded(async () => {
       try {
