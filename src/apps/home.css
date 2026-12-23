@@ -67,3 +67,19 @@
   background: #fee2e2;
   color: #991b1b;
 }
+
+.home-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.home-review ul {
+  margin: 0.25rem 0 0.75rem;
+  padding-left: 1.25rem;
+}
+
+.home-review .error,
+.app-instructions {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

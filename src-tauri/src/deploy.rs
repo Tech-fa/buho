@@ -1690,7 +1690,7 @@ fn effective_from_email(value: &str) -> String {
     }
 }
 
-fn acceptable_email(value: &str) -> bool {
+pub(crate) fn acceptable_email(value: &str) -> bool {
     valid_sign_in_email(value)
 }
 

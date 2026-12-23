@@ -1,13 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
 import { logError } from "../log";
 import { openBrowser, openSetup } from "../chrome/shell";
-import type { AppInstance, CatalogView, InstanceStatus } from "../contracts/catalog";
+import { subscribe } from "../chrome/router";
+import { addedInstanceId, type AddedApp, type AppInstance, type AppPreview, type CatalogView, type InstanceStatus } from "../contracts/catalog";
 import "./home.css";
 
 const root = document.querySelector("#view-home") as HTMLElement;
 
 let catalog: CatalogView | null = null;
+let added: AddedApp[] = [];
+/** The folder that was chosen with "Add app" and waits for a yes. */
+let review: { path: string; preview: AppPreview } | null = null;
+let addProblem = "";
+let adding = false;
 /** Instance id -> whether its app answered the last health check. */
 let health: Record<string, boolean> = {};
 
@@ -22,6 +29,98 @@ function labelFor(status: InstanceStatus): string {
   if (status === "deploying") return "Setting up";
   if (status === "error") return "Needs attention";
   return "Set up";
+}
+
+function redraw(): void {
+  if (catalog) render(catalog);
+}
+
+async function chooseApp(): Promise<void> {
+  addProblem = "";
+  review = null;
+  try {
+    const path = await open({ directory: true, multiple: false, title: "Choose the project's buho folder" });
+    if (typeof path === "string") {
+      review = { path, preview: await invoke<AppPreview>("preview_app", { path }) };
+    }
+  } catch (error) {
+    logError("add app", error);
+    addProblem = String(error);
+  }
+  redraw();
+}
+
+async function addReviewed(): Promise<void> {
+  if (!review || adding) return;
+  const { path, preview } = review;
+  adding = true;
+  redraw();
+  try {
+    await invoke("add_app", { path, digest: preview.digest });
+    openSetup(addedInstanceId(preview.id));
+  } catch (error) {
+    logError("add app", error);
+    addProblem = String(error);
+  }
+  adding = false;
+  review = null;
+  redraw();
+}
+
+function line(tag: "p" | "h2" | "li", text: string, className = ""): HTMLElement {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = className;
+  return node;
+}
+
+function reviewPanel(): HTMLElement {
+  const panel = document.createElement("section");
+  panel.className = "panel home-review";
+  if (!review) {
+    const problem = line("p", addProblem, "error");
+    problem.setAttribute("role", "alert");
+    panel.append(line("h2", "This app cannot be added"), problem);
+    return panel;
+  }
+  const { preview } = review;
+  const steps = document.createElement("ul");
+  steps.append(...preview.steps.map((step) => line("li", step)));
+  const actions = document.createElement("div");
+  actions.className = "actions";
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "primary";
+  add.textContent = "Add this app";
+  add.disabled = adding;
+  add.addEventListener("click", () => void addReviewed());
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.textContent = "Cancel";
+  cancel.disabled = adding;
+  cancel.addEventListener("click", () => {
+    review = null;
+    redraw();
+  });
+  actions.append(add, cancel);
+  panel.append(
+    line("h2", `Add ${preview.name}?`),
+    line("p", preview.summary),
+    line("p", "Steps:"),
+    steps,
+    line("p", `Needs a server with ${preview.memoryMb} MB of memory and ports ${preview.ports.join(", ")}.`),
+    line("p", `Files for the server: ${preview.files.join(", ") || "none"}.`),
+    line("p", `Secrets it asks for: ${preview.secrets.join(", ") || "none"}.`),
+    line("p", "Only add apps from people you trust. Nothing runs until you approve it.", "hint"),
+    actions,
+  );
+  return panel;
+}
+
+function addedCard(app: AddedApp): HTMLButtonElement {
+  const status: InstanceStatus = app.problem ? "error" : "not_installed";
+  const instance = { id: addedInstanceId(app.id), productId: app.id, name: app.name, status };
+  return card({ ...instance, appUrl: null, apiUrl: null, message: "" }, app.summary);
 }
 
 function card(instance: AppInstance, summary: string): HTMLButtonElement {
@@ -65,20 +164,33 @@ function render(view: CatalogView): void {
   browser.className = "home-browser";
   browser.textContent = "Open browser";
   browser.addEventListener("click", () => openBrowser());
-  header.append(eyebrow, heading, intro, browser);
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "home-browser";
+  add.textContent = "Add app";
+  add.addEventListener("click", () => void chooseApp());
+  const buttons = document.createElement("div");
+  buttons.className = "home-actions";
+  buttons.append(browser, add);
+  header.append(eyebrow, heading, intro, buttons);
+  if (review || addProblem) header.append(reviewPanel());
   const list = document.createElement("div");
   list.className = "home-list";
   for (const instance of view.instances) {
     const product = view.products.find((item) => item.id === instance.productId);
     list.append(card(instance, product?.summary ?? ""));
   }
+  list.append(...added.map(addedCard));
   page.append(header, list);
   root.append(page);
 }
 
 export async function refreshCatalog(): Promise<void> {
   try {
-    catalog = await invoke<CatalogView>("catalog_view");
+    [catalog, added] = await Promise.all([
+      invoke<CatalogView>("catalog_view"),
+      invoke<AddedApp[]>("added_apps"),
+    ]);
     render(catalog);
   } catch (error) {
     logError("apps", error);
@@ -102,7 +214,10 @@ export async function refreshAppHealth(): Promise<void> {
 }
 
 export function bootHome(): void {
-  void refreshCatalog();
+  subscribe((route) => {
+    if (route.name === "home") void refreshCatalog();
+    else addProblem = "";
+  });
   window.setInterval(() => {
     void refreshAppHealth();
   }, 8000);

@@ -63,6 +63,12 @@ A folder with no manifest still runs. Settings are inferred from an existing `co
 
 Saved settings go in the OS app-data folder and override `config.json` inside the build. Replacing the build folder does not wipe them.
 
+## Your own apps
+
+**Add app** on the home screen takes a project's `buho/` folder, whose `buho.json` lists what its setup asks for. Buho checks the file, shows what it found, and gives the app its own page with a form per step. Secrets go in an encrypted file, with the key in the macOS Keychain or the Windows Credential Manager.
+
+This is the first part only: Buho cannot put an added app on a server yet. The file format and the plan are in [docs/deploy-apps](docs/deploy-apps/README.md), with [a sample to try](docs/deploy-apps/examples/ticket-runner/buho/buho.json).
+
 ## Ticket runner
 
 The home screen lists **Ticket runner** next to Fourss. Its card opens the ticket runner setup screen, where every key and password it needs is entered. Buho keeps them in `ticket-runner.json` in the app-data folder (mode `0600`) and never sends a saved secret back to the page.

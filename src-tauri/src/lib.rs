@@ -1,5 +1,7 @@
 mod agent_context;
+mod app_file;
 mod app_update;
+mod apps;
 mod browser;
 mod catalog;
 mod chats;
@@ -18,6 +20,7 @@ mod settings;
 mod tabs;
 mod terminal;
 mod ticket_runner;
+mod vault;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -967,6 +970,54 @@ fn delete_droplet(shell: tauri::State<Shell>) -> Result<DeploymentView, String> 
     journal::logged("read setup", shell.deployment_view())
 }
 
+// Apps added from a project's buho folder. `async`: off the main thread, as the system may ask the person to
+// unlock the key store, and reading files can be slow.
+
+#[tauri::command(async)]
+fn added_apps(apps: tauri::State<apps::Apps>) -> Vec<apps::Card> {
+    apps.list()
+}
+
+#[tauri::command(async)]
+fn preview_app(apps: tauri::State<apps::Apps>, path: String) -> Result<apps::Preview, String> {
+    journal::logged("read app folder", apps.preview(Path::new(&path)))
+}
+
+#[tauri::command(async)]
+fn add_app(apps: tauri::State<apps::Apps>, path: String, digest: String) -> Result<(), String> {
+    journal::logged("add app", apps.add(Path::new(&path), &digest))
+}
+
+#[tauri::command(async)]
+fn added_app(apps: tauri::State<apps::Apps>, id: String) -> Result<apps::AppView, String> {
+    journal::logged("read app", apps.view(&id))
+}
+
+#[tauri::command(async)]
+fn save_app_step(
+    apps: tauri::State<apps::Apps>,
+    id: String,
+    step: String,
+    answers: std::collections::BTreeMap<String, String>,
+) -> Result<apps::AppView, String> {
+    journal::logged("save app step", apps.save_step(&id, &step, answers))
+}
+
+#[tauri::command(async)]
+fn clear_app_step(apps: tauri::State<apps::Apps>, id: String, step: String) -> Result<apps::AppView, String> {
+    journal::logged("clear app step", apps.clear_step(&id, &step))
+}
+
+#[tauri::command(async)]
+fn remove_app(apps: tauri::State<apps::Apps>, id: String) -> Result<(), String> {
+    journal::logged("remove app", apps.remove(&id))
+}
+
+#[tauri::command(async)]
+fn open_app_link(apps: tauri::State<apps::Apps>, id: String, step: String, index: usize) -> Result<(), String> {
+    journal::logged("open page", apps.link(&id, &step, index).and_then(|url| open_in_browser(&url)))
+}
+
 #[tauri::command]
 fn terminal_start(
     app: AppHandle,
@@ -1039,6 +1090,7 @@ pub fn run() {
             let harness = harness::Harness::spawn(app.handle().clone());
             app.manage(control);
             app.manage(shell);
+            app.manage(apps::Apps::new(&data_dir, vault::Vault::new(Box::new(vault::SystemKeyStore))));
             app.manage(workspace);
             app.manage(gate);
             app.manage(harness);
@@ -1077,6 +1129,14 @@ pub fn run() {
             download_backup,
             catalog_view,
             app_health,
+            added_apps,
+            preview_app,
+            add_app,
+            added_app,
+            save_app_step,
+            clear_app_step,
+            remove_app,
+            open_app_link,
             ticket_runner_state,
             save_ticket_runner,
             save_ticket_runner_domain,

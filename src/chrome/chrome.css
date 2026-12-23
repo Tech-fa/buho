@@ -51,7 +51,8 @@ body.workspace-open .chrome-title {
 
 /* Setup pages scroll inside: the steps sidebar and the open section each scroll on their own. */
 #view-setup:not([hidden]),
-#view-ticket-runner:not([hidden]) {
+#view-ticket-runner:not([hidden]),
+#view-added-app:not([hidden]) {
   display: flex;
   flex-direction: column;
   overflow: hidden;
