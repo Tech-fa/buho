@@ -1,7 +1,7 @@
 # Deploying any app with Buho
 
-Status: stage 1 of "Order of work" is built (adding an app, its forms, its encrypted secrets), and of stage 2 connecting a
-server you already have. Creating a DigitalOcean one is not. Nothing runs on the server yet, Buho only looks at it. Fourss and ticket runner keep their own screens and code.
+Status: stages 1 to 3 of "Order of work" are built, except creating a DigitalOcean server: for now you connect one you
+already have. The HTTPS step and the actions (stage 4) and the skill (stage 5) are not built. Fourss and ticket runner keep their own screens and code.
 
 A project describes its setup in a file. Buho shows the steps, keeps the secrets and runs the work on the server.
 An AI agent, connected through MCP, writes the scripts. Buho saves them and runs them again without the agent.
@@ -79,7 +79,8 @@ previous `.env` back and runs the step's `apply` action, so the app stays reacha
 ## MCP
 
 Address: `http://127.0.0.1:47323/mcp`, on this computer only. The token goes in the `Authorization` header and is kept
-between restarts, so an agent stays connected; you can replace it in Buho. Requests with a browser `Origin` are refused.
+between restarts, so an agent stays connected; you can replace it in Buho. Requests with a browser `Origin`, or for another
+`Host`, are refused. When the port is taken Buho says so and does not pick another.
 
 It is separate from today's MCP server on port 47322, which controls the open page. Neither token works on the other.
 
@@ -87,9 +88,10 @@ It is separate from today's MCP server on port 47322, which controls the open pa
 | --- | --- | --- |
 | `list_apps` | | id, name, state |
 | `get_app` | `app` | steps and actions with state, instructions, addresses, files, environment variable **names** marked set, missing or empty |
+| `get_file` | `app`, `path` | the text of one of the app's files |
 | `get_script` | `app`, `step` | the saved script and its version |
-| `save_script` | `app`, `step`, `script`, `summary` | version; bash syntax problems |
-| `run_step` | `app`, `step` | `run`, state `waiting_for_approval` or `running` |
+| `save_script` | `app`, `step`, `script`, `summary` | version. Hidden characters are refused; bash checks the syntax on the server before running any of it |
+| `run_step` | `app`, `step` | `run`, state `waiting_for_approval` |
 | `get_run` | `run`, `after` | state, exit code, new output with secrets hidden |
 | `stop_run` | `run` | state |
 | `check_step` | `app`, `step` | each check: passed, or what is wrong |
@@ -113,12 +115,14 @@ Each script runs as root in `/opt/buho/<id>/` with the app's variables, plus `BU
 
 Buho uploads the files, the `.env` (mode `0600`) and the script, then starts it detached from the SSH connection with a
 lock per app. A closed laptop or a restarted Buho does not stop it: Buho reads its log and result when it is back.
+When you change a form after an install, Buho says that the server does not have it yet; running the install step again
+sends it.
 
 ### Approval
 
 | What | Approval |
 | --- | --- |
-| A new or changed script, or a changed app file | Shows the script, what changed, and which secrets it names |
+| A new or changed script, or a changed app file | Shows the script, what changed, and which secrets it names. When it changes while you read, your click does not count |
 | The same script again | None: you press the button yourself. When the agent asks, one click |
 | `destructive` | Always, by typing the app's name, after a backup |
 

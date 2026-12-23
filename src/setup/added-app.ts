@@ -1,11 +1,13 @@
 // The page of an app added from a project's buho folder. Everything on it comes from that file, which somebody
 // else wrote: it is only ever put on the page as text.
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { addedAppId } from "../contracts/catalog";
 import { setRoute, subscribe } from "../chrome/router";
 import { logError } from "../log";
-import { mountSections, setSectionState } from "./sections";
+import { lineDiff } from "./line-diff";
+import { mountSections, setSectionState, type SectionState } from "./sections";
 
 type InputType = "text" | "email" | "url" | "number" | "boolean" | "choice" | "domain" | "secret" | "secretFile";
 
@@ -31,8 +33,47 @@ type StepView = {
   links: string[];
   copy: { label: string; value: string | null }[];
   inputs: InputView[];
-  state: "open" | "waiting" | "done" | "redo" | "later";
+  state: "open" | "waiting" | "done" | "redo";
+  blocked: string;
+  script: ScriptView | null;
+  run: RunView | null;
+  checks: string[];
+  check_results: CheckResult[];
 };
+
+type CheckResult = { check: string; passed: boolean | null; detail: string };
+
+type ScriptView = {
+  version: number;
+  hash: string;
+  summary: string;
+  text: string;
+  approved: boolean;
+  previous: string | null;
+  secrets: string[];
+};
+
+type RunState =
+  | "waiting_for_approval"
+  | "running"
+  | "checking"
+  | "waiting_for_confirmation"
+  | "succeeded"
+  | "failed"
+  | "stopped"
+  | "declined";
+
+type RunView = {
+  id: string;
+  version: number;
+  state: RunState;
+  message: string;
+  checks: CheckResult[];
+  stopping: boolean;
+  log: string;
+};
+
+type Connection = { url: string; token: string; problem: string };
 
 type AppView = {
   id: string;
@@ -42,6 +83,8 @@ type AppView = {
   diskGb: number | null;
   ports: number[];
   server: ServerView | null;
+  settingsChanged: boolean;
+  passwords: [string, string][];
   steps: StepView[];
 };
 
@@ -64,6 +107,7 @@ type Painter = (step: StepView) => void;
 const view = document.querySelector("#view-added-app") as HTMLElement;
 let painters = new Map<string, Painter>();
 let paintServer: (server: ServerView | null) => void = () => undefined;
+let paintNotes: (app: AppView) => void = () => undefined;
 let shown = "";
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -101,6 +145,7 @@ function errorLine(): HTMLElement {
 
 function paint(app: AppView): void {
   paintServer(app.server);
+  paintNotes(app);
   for (const step of app.steps) painters.get(step.id)?.(step);
 }
 
@@ -227,15 +272,253 @@ function serverPanel(app: AppView): HTMLElement {
   return section;
 }
 
-function runPanel(step: StepView): HTMLElement {
-  const { section } = panel(step.title);
-  if (step.after.length) section.append(el("p", `Comes after: ${step.after.join(", ")}.`, "hint"));
+function copyButton(label: string, text: () => string): HTMLButtonElement {
+  const node = button(label, () => {
+    void navigator.clipboard.writeText(text()).then(
+      () => {
+        node.textContent = "Copied";
+        window.setTimeout(() => (node.textContent = label), 1500);
+      },
+      (error: unknown) => logError("copy", error),
+    );
+  });
+  return node;
+}
+
+function checkList(results: CheckResult[]): HTMLElement[] {
+  return results.map((result) => {
+    const mark = result.passed === null ? "?" : result.passed ? "✓" : "✗";
+    const line = el("li", `${mark} ${result.check}${result.detail ? `: ${result.detail}` : ""}`);
+    if (result.passed === false) line.className = "check-failed";
+    return line;
+  });
+}
+
+function agentPanel(app: AppView): HTMLElement {
+  const { section } = panel("Your agent");
+  const problem = errorLine();
+  const holder = el("div");
+  const draw = (connection: Connection): void => {
+    problem.textContent = connection.problem;
+    const command =
+      `claude mcp add --transport http buho ${connection.url} ` + `--header "Authorization: Bearer ${connection.token}"`;
+    const config = JSON.stringify(
+      { mcpServers: { buho: { url: connection.url, headers: { Authorization: `Bearer ${connection.token}` } } } },
+      null,
+      2,
+    );
+    let sure = false;
+    const replace = button("Replace the token", () => {
+      if (!sure) {
+        sure = true;
+        replace.textContent = "Yes, and connect my agents again";
+        return;
+      }
+      void load("replace_agent_token");
+    });
+    const actions = el("div", "", "actions");
+    actions.append(
+      copyButton("Copy for Claude Code", () => command),
+      copyButton("Copy for Cursor (mcp.json)", () => config),
+      replace,
+    );
+    const ask = `Set up ${app.name} with Buho: read the app "${app.id}" with get_app, then do its run steps in order.`;
+    holder.replaceChildren(
+      el("p", "1. Connect your agent to Buho. Run the copied command in a terminal, or add the copied text to mcp.json."),
+      actions,
+      el("p", "The copied text has a token. Whoever has it can suggest scripts and read output, but cannot approve.", "hint"),
+      el("p", "2. Tell your agent:"),
+      el("p", ask, "callout app-instructions"),
+      copyButton("Copy this message", () => ask),
+      el("p", "3. Approve its scripts here. Nothing runs on your server before that.", "app-last"),
+    );
+  };
+  async function load(command: string): Promise<void> {
+    try {
+      draw(await invoke<Connection>(command));
+    } catch (error) {
+      logError("agent connection", error);
+      problem.textContent = String(error);
+    }
+  }
   section.append(
-    el("p", "Your AI agent will do this step on the server. This version of Buho cannot run it yet.", "callout"),
-    el("label", "What the project asks for"),
-    el("p", step.text, "app-instructions"),
+    el("p", "An AI agent writes the scripts for this app. It never gets your secrets or a connection to the server."),
+    holder,
+    problem,
   );
   setSectionState(section, "info");
+  void load("agent_connection");
+  return section;
+}
+
+function scriptText(script: ScriptView): HTMLElement {
+  const box = el("pre", "", "app-output app-script");
+  box.tabIndex = 0;
+  if (script.previous === null) {
+    box.textContent = script.text;
+    return box;
+  }
+  for (const line of lineDiff(script.previous, script.text)) {
+    const mark = line.kind === "added" ? "+ " : line.kind === "removed" ? "- " : "  ";
+    box.append(el("span", `${mark}${line.text}\n`, `diff-${line.kind}`));
+  }
+  return box;
+}
+
+const RUN_TEXT: Record<RunState, string> = {
+  waiting_for_approval: "Your agent asks to run this script. Read it first.",
+  running: "Running on your server. You can close Buho; it goes on.",
+  checking: "The script ended. Checking that it worked…",
+  waiting_for_confirmation: "It worked so far. Please answer the question below.",
+  succeeded: "Done.",
+  failed: "It did not work. Your agent can read the output and fix the script.",
+  stopped: "Stopped.",
+  declined: "You said no to this one.",
+};
+
+function runPanel(appId: string, step: StepView): HTMLElement {
+  const { section, note } = panel(step.title);
+  const problem = errorLine();
+  const failed = errorLine();
+  const holder = el("div");
+  const status = el("p", "", "app-status");
+  const results = el("ul", "", "app-checks");
+  const output = el("pre", "", "app-output");
+  output.tabIndex = 0;
+  const script = el("div");
+  const run = button("", () => void act("start_app_step", { step: step.id, hash: shownHash }), "primary");
+  const decline = button("Say no", () => {
+    if (reason.hidden) {
+      reason.hidden = false;
+      reason.focus();
+      decline.textContent = "Send no";
+    } else {
+      void act("decline_app_step", { step: step.id, reason: reason.value });
+    }
+  });
+  const reason = el("textarea");
+  reason.placeholder = "What should your agent change? (optional)";
+  reason.setAttribute("aria-label", "What should your agent change?");
+  let runId = "";
+  const stop = button("Stop", () => void act("stop_app_step", { run: runId }));
+  const yes = button("Yes", () => void act("confirm_app_step", { step: step.id, yes: true }), "primary");
+  const no = button("No", () => void act("confirm_app_step", { step: step.id, yes: false }));
+  const buttons = [run, decline, stop, yes, no];
+  const actions = el("div", "", "actions");
+  actions.append(...buttons);
+
+  /** The script on the page. A yes is for exactly this one. */
+  let shownHash = "";
+  let unread = false;
+  let busy = false;
+  const enable = (): void => {
+    for (const item of buttons) item.disabled = busy;
+    run.disabled = busy || unread;
+  };
+
+  async function act(command: string, extra: Record<string, unknown>): Promise<void> {
+    // Busy from the click on: a finished step would make the page move on before Buho answers.
+    const before = section.dataset.state as SectionState;
+    setSectionState(section, "info");
+    problem.textContent = "";
+    busy = true;
+    enable();
+    try {
+      const next = await invoke<AppView>(command, { id: appId, ...extra });
+      if (shown === appId) paint(next);
+    } catch (error) {
+      logError(step.title, error);
+      problem.textContent = String(error);
+      setSectionState(section, before);
+    } finally {
+      busy = false;
+      enable();
+    }
+  }
+
+  const list = el("ul");
+  list.append(...step.checks.map((check) => el("li", check)));
+  const about = el("details");
+  about.append(
+    el("summary", "What the project asks for"),
+    el("p", step.text, "app-instructions"),
+    el("p", "Buho checks afterwards:"),
+    list,
+  );
+  if (step.after.length) section.append(el("p", `Comes after: ${step.after.join(", ")}.`, "hint"));
+  holder.append(status, failed, results, output, script, reason, problem, actions);
+  section.append(about, holder);
+
+  let runShown = "";
+  let scriptDrawn = "";
+  const follow: Painter = (next) => {
+    const state = next.run?.state;
+    const waiting = state === "waiting_for_approval";
+    const active = state === "running" || state === "checking";
+    runId = next.run?.id ?? "";
+    note.textContent = next.state === "done" && (!state || state === "succeeded") ? "Done" : "";
+    const about = state && next.run?.stopping && active ? "Stopping…" : state ? RUN_TEXT[state] : "";
+    const missing = next.script ? "" : "No script yet. Your agent writes it: see \"Your agent\".";
+    status.textContent = next.blocked || about || missing || "Ready to run.";
+    failed.textContent = state === "failed" ? (next.run?.message ?? "") : "";
+    if (state !== "failed" && next.run?.message) status.textContent += ` ${next.run.message}`;
+    results.replaceChildren(...checkList(next.run?.checks ?? []));
+    const log = next.run?.log ?? "";
+    if (output.textContent !== log) {
+      const following = output.scrollTop + output.clientHeight >= output.scrollHeight - 20;
+      output.textContent = log;
+      if (following) output.scrollTop = output.scrollHeight;
+    }
+    output.hidden = !log;
+
+    const drawn = `${next.script?.hash ?? ""} ${next.script?.approved ?? false}`;
+    if (drawn !== scriptDrawn) {
+      scriptDrawn = drawn;
+      const before = shownHash;
+      shownHash = next.script?.hash ?? "";
+      script.replaceChildren();
+      if (next.script) {
+        const title = next.script.previous === null ? "Script" : "Script, with what changed since the one you approved";
+        script.append(el("h3", `${title} (version ${next.script.version})`));
+        // The agent's words, not Buho's.
+        if (next.script.summary) script.append(el("p", `Your agent says: ${next.script.summary}`));
+        const names = next.script.secrets.join(", ");
+        script.append(el("p", names ? `It names these secrets: ${names}.` : "It names no secrets.", "hint"));
+        script.append(scriptText(next.script));
+      }
+      if (before && shownHash && before !== shownHash) {
+        // It changed under the pointer: leave time to see that before a click counts.
+        unread = true;
+        const changed = shownHash;
+        problem.textContent = "The script just changed. Read it again.";
+        window.setTimeout(() => {
+          if (shownHash !== changed) return;
+          unread = false;
+          enable();
+        }, 2000);
+      }
+    }
+    run.hidden = !next.script || next.blocked !== "" || active || state === "waiting_for_confirmation";
+    run.textContent = next.script?.approved ? (next.state === "done" ? "Run again" : "Run") : "Approve and run";
+    decline.hidden = !waiting;
+    if (!waiting || runShown !== runId) {
+      reason.hidden = true;
+      reason.value = "";
+      decline.textContent = "Say no";
+    }
+    runShown = runId;
+    stop.hidden = !active || next.run?.stopping === true;
+    yes.hidden = no.hidden = state !== "waiting_for_confirmation";
+    enable();
+    // Running a finished step again is not finished until that run is: the page moves on from finished steps.
+    const settled = !state || state === "succeeded";
+    const needed = waiting || state === "waiting_for_confirmation" || (!next.optional && !next.blocked);
+    if (next.state === "done" && settled) setSectionState(section, "done");
+    else if (active) setSectionState(section, "info");
+    else setSectionState(section, needed ? "todo" : next.optional ? "optional" : "info");
+  };
+  painters.set(step.id, follow);
+  follow(step);
   return section;
 }
 
@@ -369,27 +652,34 @@ function formPanel(appId: string, step: StepView): HTMLElement {
   const save = el("button", step.inputs.length ? "Save" : "Mark as done", "primary");
   save.type = "submit";
 
+  const results = el("ul", "", "app-checks");
+  const check = button("Check now", () => void change("check_app_step", {}));
+  const yes = button("Yes, that is right", () => void change("confirm_app_step", { yes: true }));
+
   let painted = "";
   async function change(command: string, extra: Record<string, unknown>): Promise<void> {
     say("");
-    save.disabled = clear.disabled = true;
+    save.disabled = clear.disabled = check.disabled = yes.disabled = true;
+    if (command === "check_app_step") check.textContent = "Checking…";
     try {
       const next = await invoke<AppView>(command, { id: appId, step: step.id, ...extra });
       // Another app may have been opened meanwhile.
-      painted = ""; // show what was saved, also when it reads the same as before
+      // Show what was saved, also when it reads the same as before. A check saves nothing.
+      if (command === "save_app_step" || command === "clear_app_step") painted = "";
       if (shown === appId) paint(next);
     } catch (error) {
       logError(step.title, error);
       say(String(error));
     } finally {
-      save.disabled = clear.disabled = false;
+      save.disabled = clear.disabled = check.disabled = yes.disabled = false;
+      check.textContent = "Check now";
     }
   }
 
   const clear = button("Clear this step", () => void change("clear_app_step", {}));
   const actions = el("div", "", "actions");
-  actions.append(save, clear);
-  form.append(...fields.map((item) => item.node), redo, problem, actions);
+  actions.append(save, check, yes, clear);
+  form.append(...fields.map((item) => item.node), redo, results, problem, actions);
   form.noValidate = true; // Buho checks the answers itself, with the project's rules.
   form.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -410,10 +700,14 @@ function formPanel(appId: string, step: StepView): HTMLElement {
     painted = answers;
     clear.hidden = next.state === "open";
     redo.textContent = next.state === "redo" ? "A value this step depends on changed. Check it and save again." : "";
-    note.textContent = next.state === "waiting" ? "Saved. This version of Buho cannot check it yet." : "";
+    results.replaceChildren(...checkList(next.check_results));
+    check.hidden = !next.checks.length || next.state === "open";
+    yes.hidden = !next.check_results.some((result) => result.passed === null);
+    const waits = next.copy.some((item) => item.value === null) ? "Saved. Connect a server to finish it." : "Saved, not checked yet.";
+    note.textContent = next.state === "waiting" ? waits : "";
     setSectionState(
       section,
-      next.state === "done" ? "done" : next.state === "waiting" ? "info" : next.optional ? "optional" : "todo",
+      next.state === "done" ? "done" : next.optional ? "optional" : "todo",
     );
   };
   painters.set(step.id, follow);
@@ -450,6 +744,49 @@ function removePanel(appId: string): HTMLElement {
   return section;
 }
 
+/** What concerns the whole app: changed settings, and passwords Buho made. */
+function notes(app: AppView): HTMLElement {
+  const box = el("div");
+  const changed = el(
+    "p",
+    "You changed settings after they were last sent to the server. Run the install step again to use them.",
+    "callout warning",
+  );
+  const passwords = el("div");
+  let painted = "";
+  paintNotes = (next) => {
+    changed.hidden = !next.settingsChanged;
+    const names = JSON.stringify(next.passwords);
+    if (names === painted) return;
+    painted = names;
+    passwords.replaceChildren(
+      ...next.passwords.map(([name, purpose]) => {
+        const line = el("div", "", "callout app-password");
+        const value = el("code");
+        const show = button("Show", () => {
+          if (value.textContent) {
+            value.textContent = "";
+            show.textContent = "Show";
+            return;
+          }
+          invoke<string>("app_password", { id: app.id, name }).then(
+            (password) => {
+              value.textContent = password;
+              show.textContent = "Hide";
+            },
+            (error: unknown) => logError("show a password", error),
+          );
+        });
+        line.append(el("span", `${purpose}: `), value, show);
+        return line;
+      }),
+    );
+  };
+  box.append(changed, passwords);
+  paintNotes(app);
+  return box;
+}
+
 function header(title: string, summary: string): HTMLElement {
   const node = el("header");
   node.append(el("p", "Setup", "eyebrow"), el("h1", title), el("p", summary));
@@ -460,13 +797,14 @@ async function show(appId: string): Promise<void> {
   shown = appId;
   painters = new Map();
   paintServer = () => undefined;
+  paintNotes = () => undefined;
   view.replaceChildren();
   const main = el("main", "", "setup");
   try {
     const app = await invoke<AppView>("added_app", { id: appId });
     if (shown !== appId) return;
-    main.append(header(app.name, app.summary), serverPanel(app));
-    for (const step of app.steps) main.append(step.kind === "form" ? formPanel(app.id, step) : runPanel(step));
+    main.append(header(app.name, app.summary), notes(app), serverPanel(app), agentPanel(app));
+    for (const step of app.steps) main.append(step.kind === "form" ? formPanel(app.id, step) : runPanel(app.id, step));
   } catch (error) {
     if (shown !== appId) return;
     logError("open app", error);
@@ -479,7 +817,27 @@ async function show(appId: string): Promise<void> {
   mountSections(view);
 }
 
+async function refresh(): Promise<void> {
+  const id = shown;
+  if (!id) return;
+  try {
+    const app = await invoke<AppView>("added_app", { id });
+    if (shown === id) paint(app);
+  } catch (error) {
+    logError("read app", error);
+  }
+}
+
 export function mountAddedApp(): void {
+  // Output comes in many small pieces: one look for all of those in a moment.
+  let timer = 0;
+  void listen<string>("app-changed", (event) => {
+    if (event.payload !== shown || timer) return;
+    timer = window.setTimeout(() => {
+      timer = 0;
+      void refresh();
+    }, 250);
+  }).catch((error: unknown) => logError("app changes", error));
   subscribe((route) => {
     const id = route.name === "setup" ? addedAppId(route.instanceId) : null;
     if (id === null) {

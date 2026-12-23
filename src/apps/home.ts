@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { logError } from "../log";
 import { openBrowser, openSetup } from "../chrome/shell";
-import { subscribe } from "../chrome/router";
+import { getRoute, subscribe } from "../chrome/router";
 import { addedInstanceId, type AddedApp, type AppInstance, type AppPreview, type CatalogView, type InstanceStatus } from "../contracts/catalog";
 import "./home.css";
 
@@ -118,7 +118,7 @@ function reviewPanel(): HTMLElement {
 }
 
 function addedCard(app: AddedApp): HTMLButtonElement {
-  const status: InstanceStatus = app.problem ? "error" : "not_installed";
+  const status: InstanceStatus = app.problem || app.waiting ? "error" : app.running ? "deploying" : "not_installed";
   const instance = { id: addedInstanceId(app.id), productId: app.id, name: app.name, status };
   return card({ ...instance, appUrl: null, apiUrl: null, message: "" }, app.summary);
 }
@@ -223,6 +223,12 @@ export function bootHome(): void {
   }, 8000);
   void listen("catalog-updated", () => {
     void refreshCatalog();
+  }).catch((error: unknown) => {
+    logError("apps", error);
+  });
+  void listen("app-changed", () => {
+    // Its page follows it by itself; here only the cards matter.
+    if (getRoute().name === "home") void refreshCatalog();
   }).catch((error: unknown) => {
     logError("apps", error);
   });

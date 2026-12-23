@@ -1,5 +1,7 @@
 mod agent_context;
 mod app_file;
+mod app_mcp;
+mod app_runs;
 mod app_update;
 mod apps;
 mod browser;
@@ -14,6 +16,7 @@ mod http_gate;
 mod journal;
 mod llm_key;
 mod permissions;
+mod remote_run;
 mod sandbox;
 mod server;
 mod server_link;
@@ -975,28 +978,28 @@ fn delete_droplet(shell: tauri::State<Shell>) -> Result<DeploymentView, String> 
 // unlock the key store, and reading files can be slow.
 
 #[tauri::command(async)]
-fn added_apps(apps: tauri::State<apps::Apps>) -> Vec<apps::Card> {
+fn added_apps(apps: tauri::State<Arc<apps::Apps>>) -> Vec<apps::Card> {
     apps.list()
 }
 
 #[tauri::command(async)]
-fn preview_app(apps: tauri::State<apps::Apps>, path: String) -> Result<apps::Preview, String> {
+fn preview_app(apps: tauri::State<Arc<apps::Apps>>, path: String) -> Result<apps::Preview, String> {
     journal::logged("read app folder", apps.preview(Path::new(&path)))
 }
 
 #[tauri::command(async)]
-fn add_app(apps: tauri::State<apps::Apps>, path: String, digest: String) -> Result<(), String> {
+fn add_app(apps: tauri::State<Arc<apps::Apps>>, path: String, digest: String) -> Result<(), String> {
     journal::logged("add app", apps.add(Path::new(&path), &digest))
 }
 
 #[tauri::command(async)]
-fn added_app(apps: tauri::State<apps::Apps>, id: String) -> Result<apps::AppView, String> {
+fn added_app(apps: tauri::State<Arc<apps::Apps>>, id: String) -> Result<apps::AppView, String> {
     journal::logged("read app", apps.view(&id))
 }
 
 #[tauri::command(async)]
 fn save_app_step(
-    apps: tauri::State<apps::Apps>,
+    apps: tauri::State<Arc<apps::Apps>>,
     id: String,
     step: String,
     answers: std::collections::BTreeMap<String, String>,
@@ -1005,14 +1008,14 @@ fn save_app_step(
 }
 
 #[tauri::command(async)]
-fn clear_app_step(apps: tauri::State<apps::Apps>, id: String, step: String) -> Result<apps::AppView, String> {
+fn clear_app_step(apps: tauri::State<Arc<apps::Apps>>, id: String, step: String) -> Result<apps::AppView, String> {
     journal::logged("clear app step", apps.clear_step(&id, &step))
 }
 
 /// The private key is read from `key_path` in Rust; its text never passes through the page.
 #[tauri::command(async)]
 fn connect_app_server(
-    apps: tauri::State<apps::Apps>,
+    apps: tauri::State<Arc<apps::Apps>>,
     id: String,
     ip: String,
     port: String,
@@ -1024,22 +1027,79 @@ fn connect_app_server(
 }
 
 #[tauri::command(async)]
-fn check_app_server(apps: tauri::State<apps::Apps>, id: String) -> Result<apps::AppView, String> {
+fn check_app_server(apps: tauri::State<Arc<apps::Apps>>, id: String) -> Result<apps::AppView, String> {
     journal::logged("check app server", apps.check_server(&id))
 }
 
 #[tauri::command(async)]
-fn disconnect_app_server(apps: tauri::State<apps::Apps>, id: String) -> Result<apps::AppView, String> {
+fn disconnect_app_server(apps: tauri::State<Arc<apps::Apps>>, id: String) -> Result<apps::AppView, String> {
     journal::logged("disconnect app server", apps.disconnect(&id))
 }
 
+/// The person's yes to the script with this hash. Only the window can call this: agents have app_mcp.rs.
 #[tauri::command(async)]
-fn remove_app(apps: tauri::State<apps::Apps>, id: String) -> Result<(), String> {
+fn start_app_step(
+    apps: tauri::State<Arc<apps::Apps>>,
+    id: String,
+    step: String,
+    hash: String,
+) -> Result<apps::AppView, String> {
+    journal::logged("start app step", apps.start_step(&id, &step, &hash))
+}
+
+#[tauri::command(async)]
+fn decline_app_step(
+    apps: tauri::State<Arc<apps::Apps>>,
+    id: String,
+    step: String,
+    reason: String,
+) -> Result<apps::AppView, String> {
+    journal::logged("decline app step", apps.decline(&id, &step, &reason))
+}
+
+#[tauri::command(async)]
+fn stop_app_step(apps: tauri::State<Arc<apps::Apps>>, id: String, run: String) -> Result<apps::AppView, String> {
+    journal::logged("stop app step", apps.stop(&id, &run).and_then(|_| apps.view(&id)))
+}
+
+#[tauri::command(async)]
+fn check_app_step(apps: tauri::State<Arc<apps::Apps>>, id: String, step: String) -> Result<apps::AppView, String> {
+    journal::logged("check app step", apps.check_step(&id, &step).and_then(|_| apps.view(&id)))
+}
+
+#[tauri::command(async)]
+fn confirm_app_step(
+    apps: tauri::State<Arc<apps::Apps>>,
+    id: String,
+    step: String,
+    yes: bool,
+) -> Result<apps::AppView, String> {
+    journal::logged("confirm app step", apps.confirm(&id, &step, yes))
+}
+
+/// Only for passwords the project marks to be shown, and only when the person asks.
+#[tauri::command(async)]
+fn app_password(apps: tauri::State<Arc<apps::Apps>>, id: String, name: String) -> Result<String, String> {
+    journal::logged("show app password", apps.shown_password(&id, &name))
+}
+
+#[tauri::command(async)]
+fn agent_connection(agents: tauri::State<app_mcp::AgentServer>) -> app_mcp::Connection {
+    agents.connection()
+}
+
+#[tauri::command(async)]
+fn replace_agent_token(agents: tauri::State<app_mcp::AgentServer>) -> Result<app_mcp::Connection, String> {
+    journal::logged("replace agent token", agents.replace_token())
+}
+
+#[tauri::command(async)]
+fn remove_app(apps: tauri::State<Arc<apps::Apps>>, id: String) -> Result<(), String> {
     journal::logged("remove app", apps.remove(&id))
 }
 
 #[tauri::command(async)]
-fn open_app_link(apps: tauri::State<apps::Apps>, id: String, step: String, index: usize) -> Result<(), String> {
+fn open_app_link(apps: tauri::State<Arc<apps::Apps>>, id: String, step: String, index: usize) -> Result<(), String> {
     journal::logged("open page", apps.link(&id, &step, index).and_then(|url| open_in_browser(&url)))
 }
 
@@ -1115,7 +1175,22 @@ pub fn run() {
             let harness = harness::Harness::spawn(app.handle().clone());
             app.manage(control);
             app.manage(shell);
-            app.manage(apps::Apps::new(&data_dir, vault::Vault::new(Box::new(vault::SystemKeyStore))));
+            let (changed, asked) = (app.handle().clone(), app.handle().clone());
+            let apps = Arc::new(apps::Apps::new(
+                &data_dir,
+                vault::Vault::new(Box::new(vault::SystemKeyStore)),
+                Box::new(move |id| {
+                    let _ = changed.emit("app-changed", id);
+                }),
+                Box::new(move |_| {
+                    if let Some(window) = asked.get_webview_window("main") {
+                        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+                    }
+                }),
+            ));
+            apps.resume();
+            app.manage(app_mcp::AgentServer::start(&data_dir, Arc::clone(&apps)));
+            app.manage(apps);
             app.manage(workspace);
             app.manage(gate);
             app.manage(harness);
@@ -1165,6 +1240,14 @@ pub fn run() {
             connect_app_server,
             check_app_server,
             disconnect_app_server,
+            start_app_step,
+            decline_app_step,
+            stop_app_step,
+            check_app_step,
+            confirm_app_step,
+            app_password,
+            agent_connection,
+            replace_agent_token,
             ticket_runner_state,
             save_ticket_runner,
             save_ticket_runner_domain,

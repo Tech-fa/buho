@@ -69,7 +69,9 @@ Saved settings go in the OS app-data folder and override `config.json` inside th
 
 The app's **Server** step connects a Linux server you already have, from any provider, by IP address and SSH key. It checks the memory, disk, ports and that no other app runs there, and changes nothing on it.
 
-Buho cannot install an added app yet. The file format and the plan are in [docs/deploy-apps](docs/deploy-apps/README.md), with [a sample to try](docs/deploy-apps/examples/ticket-runner/buho/buho.json).
+Then connect your AI agent under **Your agent**. It reads the app through Buho's MCP server and writes a script for each step. You read and approve each script in Buho, which runs it on the server, checks the result and keeps it for next time. The agent never gets a secret.
+
+Not there yet: HTTPS, updates, backups, and creating a DigitalOcean server for an added app. The file format and the plan are in [docs/deploy-apps](docs/deploy-apps/README.md), with [a sample to try](docs/deploy-apps/examples/ticket-runner/buho/buho.json).
 
 ## Ticket runner
 

@@ -39,6 +39,9 @@ pub struct AppFile {
     pub steps: Vec<Step>,
     #[serde(default)]
     pub actions: Vec<Action>,
+    /// Names every byte of the folder that counts (Bundle.digest).
+    #[serde(skip)]
+    pub digest: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -289,6 +292,17 @@ impl Step {
     }
 }
 
+impl AppFile {
+    /// Whether a placeholder's value must never be shown.
+    pub fn is_secret(&self, name: &str) -> bool {
+        match name.split_once('.') {
+            Some(("generated", _)) => true,
+            Some(("input", key)) => self.inputs.get(key).is_some_and(|input| input.kind.is_secret()),
+            _ => false,
+        }
+    }
+}
+
 impl Input {
     pub fn default_text(&self) -> String {
         match &self.default {
@@ -380,7 +394,7 @@ pub fn read_folder(chosen: &Path) -> Result<Bundle, String> {
         return Err("That folder has no buho.json. Choose the project's buho folder.".into());
     };
     let main = read_file(&folder, APP_FILE)?;
-    let app = parse(&main)?;
+    let mut app = parse(&main)?;
     let mut contents = vec![(APP_FILE.to_string(), main)];
     for name in &app.files {
         contents.push((name.clone(), read_file(&folder, name)?));
@@ -392,7 +406,8 @@ pub fn read_folder(chosen: &Path) -> Result<Bundle, String> {
             hasher.update(part);
         }
     }
-    let digest = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    let digest: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    app.digest.clone_from(&digest);
     Ok(Bundle { app, contents, digest })
 }
 
@@ -516,11 +531,7 @@ fn problems(app: &AppFile) -> Vec<String> {
         Some(("version", key)) => app.versions.contains_key(key),
         _ => name == "server.ip",
     };
-    let secret = |name: &str| match name.split_once('.') {
-        Some(("generated", _)) => true,
-        Some(("input", key)) => app.inputs.get(key).is_some_and(|input| input.kind.is_secret()),
-        _ => false,
-    };
+    let secret = |name: &str| app.is_secret(name);
     let mut text = |place: String, value: &str, secrets_allowed: bool| match placeholders(value) {
         Err(message) => need(false, format!("{place}: {message}")),
         Ok(found) => {

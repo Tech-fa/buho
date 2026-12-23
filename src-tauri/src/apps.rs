@@ -1,8 +1,8 @@
 //! Apps added from a project's `buho/` folder. Each has a folder in `<app data>/apps/<id>/`: a copy of the checked
 //! files (`app/`), what was answered (`state.json`) and the encrypted secrets (`secrets`, see vault.rs).
-//! The only thing done on a server so far is looking at it (server_link.rs). The page is never sent a secret, only whether one is saved.
+//! Scripts and runs are in app_runs.rs. The page is never sent a secret, only whether one is saved.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,39 +11,64 @@ use std::sync::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::app_file::{self, AppFile, Bundle, FormStep, InputType, Step};
+use crate::app_runs::{self, Approval, CheckResult, Run, RunState, ScriptView};
 use crate::server_link::{self, Address, Found};
 use crate::vault::Vault;
 
 const APP_DIR: &str = "app";
 const STATE_FILE: &str = "state.json";
 /// The SSH key among the app's secrets. An input cannot have a dot in its name.
-const SERVER_KEY: &str = "server.key";
+pub(crate) const SERVER_KEY: &str = "server.key";
 
 pub struct Apps {
-    dir: PathBuf,
-    vault: Vault,
+    pub(crate) dir: PathBuf,
+    pub(crate) vault: Vault,
+    /// Tells the window that an app changed.
+    on_change: Box<dyn Fn(&str) + Send + Sync>,
+    /// Tells it that an agent asks for something.
+    pub(crate) on_request: Box<dyn Fn(&str) + Send + Sync>,
     /// One change at a time: every change reads, edits and writes whole files.
     lock: Mutex<()>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Saved {
+pub(crate) struct Saved {
     /// Answers that are not secret.
     #[serde(default)]
-    values: BTreeMap<String, String>,
+    pub(crate) values: BTreeMap<String, String>,
     /// Form steps that were saved, with what their `redoWhen` values were then (none: not known yet).
     #[serde(default)]
-    done: BTreeMap<String, BTreeMap<String, Option<String>>>,
+    pub(crate) done: BTreeMap<String, BTreeMap<String, Option<String>>>,
     #[serde(default)]
-    server: Option<Server>,
+    pub(crate) server: Option<Server>,
+    /// Image versions the app was installed with.
+    #[serde(default)]
+    pub(crate) versions: BTreeMap<String, String>,
+    /// The last run of each step.
+    #[serde(default)]
+    pub(crate) runs: BTreeMap<String, Run>,
+    #[serde(default)]
+    pub(crate) approved: BTreeMap<String, Approval>,
+    /// Run steps that worked on this server.
+    #[serde(default)]
+    pub(crate) finished: BTreeSet<String>,
+    /// Results of the checks of form steps.
+    #[serde(default)]
+    pub(crate) checked: BTreeMap<String, Vec<CheckResult>>,
+    /// Steps whose `confirm` question was answered with yes.
+    #[serde(default)]
+    pub(crate) confirmed: BTreeSet<String>,
+    /// Answers changed after they were last sent to the server.
+    #[serde(default)]
+    pub(crate) settings_changed: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Server {
-    address: Address,
+pub(crate) struct Server {
+    pub(crate) address: Address,
     /// The server's known_hosts line. Every later connection must show the same identity.
-    host_line: String,
-    found: Found,
+    pub(crate) host_line: String,
+    pub(crate) found: Found,
 }
 
 #[derive(Debug, Serialize)]
@@ -67,6 +92,9 @@ pub struct Card {
     pub summary: String,
     /// Why the saved app cannot be opened; empty when it can.
     pub problem: String,
+    /// An agent or a check waits for the person.
+    pub waiting: bool,
+    pub running: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -79,6 +107,10 @@ pub struct AppView {
     pub disk_gb: Option<u32>,
     pub ports: Vec<u16>,
     pub server: Option<ServerView>,
+    /// The installed app does not have the newest answers.
+    pub settings_changed: bool,
+    /// Passwords Buho made that the person needs: name and what it is for.
+    pub passwords: Vec<(String, String)>,
     pub steps: Vec<StepView>,
 }
 
@@ -101,8 +133,14 @@ pub enum StepState {
     Done,
     /// Answered, but a value it depends on changed since.
     Redo,
-    /// The agent's work: not in this version.
-    Later,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunView {
+    #[serde(flatten)]
+    pub run: Run,
+    /// The end of the output.
+    pub log: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -117,6 +155,12 @@ pub struct StepView {
     pub copy: Vec<CopyView>,
     pub inputs: Vec<InputView>,
     pub state: StepState,
+    /// Why a run step cannot start; empty when it can.
+    pub blocked: String,
+    pub script: Option<ScriptView>,
+    pub run: Option<RunView>,
+    pub checks: Vec<String>,
+    pub check_results: Vec<CheckResult>,
 }
 
 #[derive(Debug, Serialize)]
@@ -162,11 +206,20 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 impl Apps {
-    pub fn new(data_dir: &Path, vault: Vault) -> Self {
-        Self { dir: data_dir.join("apps"), vault, lock: Mutex::new(()) }
+    pub fn new(
+        data_dir: &Path,
+        vault: Vault,
+        on_change: Box<dyn Fn(&str) + Send + Sync>,
+        on_request: Box<dyn Fn(&str) + Send + Sync>,
+    ) -> Self {
+        Self { dir: data_dir.join("apps"), vault, on_change, on_request, lock: Mutex::new(()) }
     }
 
-    fn hold(&self) -> MutexGuard<'_, ()> {
+    pub(crate) fn changed(&self, id: &str) {
+        (self.on_change)(id);
+    }
+
+    pub(crate) fn hold(&self) -> MutexGuard<'_, ()> {
         self.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -180,7 +233,7 @@ impl Apps {
         }
     }
 
-    fn open(&self, id: &str) -> Result<(PathBuf, AppFile, Saved), String> {
+    pub(crate) fn open(&self, id: &str) -> Result<(PathBuf, AppFile, Saved), String> {
         let folder = self.folder(id)?;
         let app = app_file::read_folder(&folder.join(APP_DIR))?.app;
         let saved = match fs::read(folder.join(STATE_FILE)) {
@@ -240,8 +293,20 @@ impl Apps {
         ids.sort();
         ids.into_iter()
             .map(|id| match self.open(&id) {
-                Ok((_, app, _)) => Card { id, name: app.name, summary: app.summary, problem: String::new() },
-                Err(problem) => Card { name: id.clone(), id, summary: String::new(), problem },
+                Ok((_, app, saved)) => {
+                    let any = |test: fn(RunState) -> bool| saved.runs.values().any(|run| test(run.state));
+                    Card {
+                        id,
+                        name: app.name,
+                        summary: app.summary,
+                        problem: String::new(),
+                        waiting: any(|state| matches!(state, RunState::WaitingForApproval | RunState::WaitingForConfirmation)),
+                        running: any(RunState::is_active),
+                    }
+                }
+                Err(problem) => {
+                    Card { name: id.clone(), id, summary: String::new(), problem, waiting: false, running: false }
+                }
             })
             .collect()
     }
@@ -251,10 +316,10 @@ impl Apps {
         self.view_held(id)
     }
 
-    fn view_held(&self, id: &str) -> Result<AppView, String> {
+    pub(crate) fn view_held(&self, id: &str) -> Result<AppView, String> {
         let (_, app, saved) = self.open(id)?;
         // The secrets are not opened for this: `values` has the name of each saved one.
-        let steps = app.steps.iter().map(|step| step_view(&app, &saved, step)).collect();
+        let steps = app.steps.iter().map(|step| self.step_view(id, &app, &saved, step)).collect();
         Ok(AppView {
             id: app.id.clone(),
             name: app.name.clone(),
@@ -262,11 +327,18 @@ impl Apps {
             memory_mb: app.server.memory_mb,
             disk_gb: app.server.disk_gb,
             ports: app.server.ports.clone(),
-            server: saved.server.map(|server| ServerView {
+            server: saved.server.as_ref().map(|server| ServerView {
                 fingerprint: server_link::fingerprint(&server.host_line),
-                address: server.address,
-                found: server.found,
+                address: server.address.clone(),
+                found: server.found.clone(),
             }),
+            settings_changed: saved.settings_changed && !saved.finished.is_empty(),
+            passwords: app
+                .generated
+                .iter()
+                .filter(|_| !saved.finished.is_empty())
+                .filter_map(|(name, made)| Some((name.clone(), made.show.clone()?)))
+                .collect(),
             steps,
         })
     }
@@ -290,6 +362,13 @@ impl Apps {
 
         let _held = self.hold();
         let (folder, _, mut saved) = self.open(id)?;
+        let same = saved.server.as_ref().is_some_and(|old| old.address.ip == address.ip && old.address.port == address.port);
+        if !same {
+            if saved.runs.values().any(|run| run.state.is_active()) {
+                return Err("A script is running on the other server. Stop it first.".into());
+            }
+            saved.forget_server();
+        }
         let mut secrets = self.vault.load(&self.dir, id)?;
         secrets.insert(SERVER_KEY.into(), key);
         self.vault.save(&self.dir, id, &secrets)?;
@@ -312,12 +391,12 @@ impl Apps {
         let mut secrets = self.vault.load(&self.dir, id)?;
         secrets.remove(SERVER_KEY);
         self.vault.save(&self.dir, id, &secrets)?;
-        saved.server = None;
+        saved.forget_server(); // also ends following a run there
         write_state(&folder, &saved)?;
         self.view_held(id)
     }
 
-    fn server_key(&self, id: &str) -> Result<String, String> {
+    pub(crate) fn server_key(&self, id: &str) -> Result<String, String> {
         self.vault.load(&self.dir, id)?.remove(SERVER_KEY).ok_or_else(|| "Choose the private key file.".into())
     }
 
@@ -327,6 +406,8 @@ impl Apps {
         let _held = self.hold();
         let (folder, app, mut saved) = self.open(id)?;
         let form = form(&app, step)?;
+        let before = saved.values.clone();
+        let new_secret = form.inputs.iter().any(|name| app.inputs[name].kind.is_secret() && answers.contains_key(name));
         let mut secrets = None;
         if form.inputs.iter().any(|name| app.inputs[name].kind.is_secret()) {
             secrets = Some(self.vault.load(&self.dir, id)?);
@@ -364,6 +445,9 @@ impl Apps {
         }
         let seen = form.redo_when.iter().map(|name| (name.clone(), value_of(&app, &saved, name))).collect();
         saved.done.insert(form.id.clone(), seen);
+        saved.checked.remove(step);
+        saved.confirmed.remove(step);
+        saved.settings_changed |= new_secret || saved.values != before;
         if let Some(secrets) = &secrets {
             self.vault.save(&self.dir, id, secrets)?;
         }
@@ -383,6 +467,9 @@ impl Apps {
         }
         saved.values.retain(|name, _| !form.inputs.contains(name));
         saved.done.remove(step);
+        saved.checked.remove(step);
+        saved.confirmed.remove(step);
+        saved.settings_changed = true;
         write_state(&folder, &saved)?;
         self.view_held(id)
     }
@@ -404,7 +491,7 @@ impl Apps {
     }
 }
 
-fn write_state(folder: &Path, saved: &Saved) -> Result<(), String> {
+pub(crate) fn write_state(folder: &Path, saved: &Saved) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(saved).map_err(|err| err.to_string())?;
     write_file(&folder.join(STATE_FILE), &bytes)
 }
@@ -428,8 +515,25 @@ fn read_secret_file(path: &str) -> Result<String, String> {
     String::from_utf8(fs::read(path).map_err(failed)?).map_err(|_| "That file is not text. Choose the key file.".into())
 }
 
+impl Saved {
+    /// What was done on a server says nothing about another one.
+    fn forget_server(&mut self) {
+        self.server = None;
+        self.runs.clear();
+        self.finished.clear();
+        self.checked.clear();
+        self.confirmed.clear();
+        self.settings_changed = false;
+    }
+}
+
+/// The host name of an address, once its domain is known.
+pub(crate) fn host_of(app: &AppFile, saved: &Saved, address: &str) -> Option<String> {
+    fill(app, saved, app.addresses.get(address)?.host.as_deref()?)
+}
+
 /// What a placeholder means now. None: not known yet, or a secret.
-fn value_of(app: &AppFile, saved: &Saved, name: &str) -> Option<String> {
+pub(crate) fn value_of(app: &AppFile, saved: &Saved, name: &str) -> Option<String> {
     let server = saved.server.as_ref().map(|server| &server.address);
     if name == "server.ip" {
         return server.map(|address| address.ip.clone());
@@ -438,7 +542,9 @@ fn value_of(app: &AppFile, saved: &Saved, name: &str) -> Option<String> {
         // Always the plain address for now: HTTPS comes with the secure step.
         return server.map(|server| format!("http://{}:{}", server.url_host(), address.port));
     }
-    // `version.*` is looked up when the app is installed.
+    if let Some(name) = name.strip_prefix("version.") {
+        return saved.versions.get(name).cloned();
+    }
     let key = name.strip_prefix("input.")?;
     let input = app.inputs.get(key).filter(|input| !input.kind.is_secret())?;
     let value = saved.values.get(key).cloned().unwrap_or_else(|| input.default_text());
@@ -453,7 +559,8 @@ fn fill(app: &AppFile, saved: &Saved, text: &str) -> Option<String> {
     Some(out)
 }
 
-fn step_view(app: &AppFile, saved: &Saved, step: &Step) -> StepView {
+impl Apps {
+fn step_view(&self, id: &str, app: &AppFile, saved: &Saved, step: &Step) -> StepView {
     let after = step
         .after()
         .iter()
@@ -470,11 +577,22 @@ fn step_view(app: &AppFile, saved: &Saved, step: &Step) -> StepView {
         links: Vec::new(),
         copy: Vec::new(),
         inputs: Vec::new(),
-        state: StepState::Later,
+        state: StepState::Open,
+        blocked: String::new(),
+        script: None,
+        run: None,
+        checks: app_runs::checks_text(step),
+        check_results: saved.checked.get(step.id()).cloned().unwrap_or_default(),
     };
     let form = match step {
         Step::Run(run) => {
             view.text = run.instructions.clone();
+            view.blocked = app_runs::blocked(app, saved, run);
+            view.script = self.script(id, app, saved, &run.id);
+            view.run = saved.runs.get(&run.id).map(|run| RunView { run: run.clone(), log: self.log_end(id, &run.id, 20_000) });
+            if saved.finished.contains(&run.id) {
+                view.state = StepState::Done;
+            }
             return view;
         }
         Step::Form(form) => form,
@@ -503,13 +621,16 @@ fn step_view(app: &AppFile, saved: &Saved, step: &Step) -> StepView {
             }
         })
         .collect();
+    let checks_passed = form.checks.is_empty()
+        || (!view.check_results.is_empty() && view.check_results.iter().all(|result| result.passed == Some(true)));
     view.state = match saved.done.get(&form.id) {
         None => StepState::Open,
         Some(seen) if seen.iter().any(|(name, then)| &value_of(app, saved, name) != then) => StepState::Redo,
-        Some(_) if !form.checks.is_empty() || view.copy.iter().any(|copy| copy.value.is_none()) => StepState::Waiting,
+        Some(_) if !checks_passed || view.copy.iter().any(|copy| copy.value.is_none()) => StepState::Waiting,
         Some(_) => StepState::Done,
     };
     view
+}
 }
 
 #[cfg(test)]
@@ -525,15 +646,29 @@ pub mod tests {
         dir
     }
 
-    fn with_sample(name: &str) -> (PathBuf, Apps) {
+    pub fn with_sample(name: &str) -> (PathBuf, Apps) {
         let dir = temp_dir(name);
-        let apps = Apps::new(&dir, Vault::new(Box::new(MemoryStore::default())));
+        let vault = Vault::new(Box::new(MemoryStore::default()));
+        let apps = Apps::new(&dir, vault, Box::new(|_| ()), Box::new(|_| ()));
         let digest = apps.preview(Path::new(SAMPLE)).unwrap().digest;
         apps.add(Path::new(SAMPLE), &digest).unwrap();
         (dir, apps)
     }
 
-    fn answers(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    /// As connect() leaves it.
+    pub fn with_server(apps: &Apps, problems: Vec<String>) {
+        let (folder, _, mut saved) = apps.open("tickets").unwrap();
+        let address = Address::new("203.0.113.5", "", "").unwrap();
+        let (system, processor) = ("Ubuntu".into(), "x86_64".into());
+        let found = Found { system, processor, memory_mb: 2000, disk_gb: 50, free_gb: 40, problems };
+        saved.server = Some(Server { address, host_line: String::new(), found });
+        write_state(&folder, &saved).unwrap();
+        let mut secrets = apps.vault.load(&apps.dir, "tickets").unwrap();
+        secrets.insert(SERVER_KEY.into(), "the-ssh-key".into());
+        apps.vault.save(&apps.dir, "tickets", &secrets).unwrap();
+    }
+
+    pub fn answers(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect()
     }
 
@@ -541,7 +676,7 @@ pub mod tests {
         view.steps.iter().find(|step| step.id == id).unwrap().state
     }
 
-    const SIGN_IN: [(&str, &str); 3] =
+    pub const SIGN_IN: [(&str, &str); 3] =
         [("githubClientId", "Iv1.abc"), ("githubClientSecret", "top-secret-value"), ("adminLogins", "octocat")];
 
     #[test]
@@ -564,7 +699,7 @@ pub mod tests {
     fn a_form_is_saved_without_showing_or_writing_its_secret() {
         let (dir, apps) = with_sample("form");
         assert_eq!(state(&apps.view("tickets").unwrap(), "github-sign-in"), StepState::Open);
-        assert_eq!(state(&apps.view("tickets").unwrap(), "install"), StepState::Later);
+        assert_eq!(state(&apps.view("tickets").unwrap(), "install"), StepState::Open);
         let view = apps.save_step("tickets", "github-sign-in", answers(&SIGN_IN)).unwrap();
         // The callback address is not known without a server.
         assert_eq!(state(&view, "github-sign-in"), StepState::Waiting);
@@ -620,25 +755,10 @@ pub mod tests {
         let (dir, apps) = with_sample("server");
         apps.save_step("tickets", "github-sign-in", answers(&SIGN_IN)).unwrap();
         let address = Address::new("203.0.113.5", "", "").unwrap();
-        assert!(apps.connect("tickets", address.clone(), "").unwrap_err().contains("Choose the private key"));
+        assert!(apps.connect("tickets", address, "").unwrap_err().contains("Choose the private key"));
         assert!(apps.check_server("tickets").is_err());
 
-        // As connect() leaves it.
-        let (folder, _, mut saved) = apps.open("tickets").unwrap();
-        let found = Found {
-            system: "Ubuntu".into(),
-            processor: "x86_64".into(),
-            memory_mb: 2000,
-            disk_gb: 50,
-            free_gb: 40,
-            problems: vec![],
-        };
-        saved.server = Some(Server { address, host_line: String::new(), found });
-        write_state(&folder, &saved).unwrap();
-        let mut secrets = apps.vault.load(&apps.dir, "tickets").unwrap();
-        secrets.insert(SERVER_KEY.into(), "the-ssh-key".into());
-        apps.vault.save(&apps.dir, "tickets", &secrets).unwrap();
-
+        with_server(&apps, vec![]);
         let view = apps.view("tickets").unwrap();
         assert!(!serde_json::to_string(&view).unwrap().contains("the-ssh-key"));
         let step = view.steps.iter().find(|step| step.id == "github-sign-in").unwrap();

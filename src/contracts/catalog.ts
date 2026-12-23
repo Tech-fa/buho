@@ -36,7 +36,7 @@ export const TICKET_RUNNER_PRODUCT_ID = "ticket-runner";
 export const TICKET_RUNNER_INSTANCE_ID = "ticket-runner-default";
 
 /** An app added from a project's buho folder. */
-export type AddedApp = { id: string; name: string; summary: string; problem: string };
+export type AddedApp = { id: string; name: string; summary: string; problem: string; waiting: boolean; running: boolean };
 
 export type AppPreview = {
   id: string;

@@ -130,7 +130,7 @@ pub fn read_key(path: &Path) -> Result<String, String> {
 
 /// Runs a script as root on the server and returns what it printed, with the server's identity line.
 /// An empty `host_line` accepts the identity it finds (the first connection); otherwise it must be the same one.
-fn run(address: &Address, key: &str, host_line: &str, script: &str) -> Result<(String, String), String> {
+pub fn run(address: &Address, key: &str, host_line: &str, script: &str) -> Result<(String, String), String> {
     let workspace = Workspace::new(key, host_line)?;
     // ssh splits this value at spaces unless it is quoted, and reads \ as an escape.
     let hosts = workspace.known_hosts().display().to_string().replace('\\', "/");
@@ -195,7 +195,7 @@ fn run(address: &Address, key: &str, host_line: &str, script: &str) -> Result<(S
 
 /// Reads all of it, so the other side never blocks, and keeps the first part.
 fn drain(source: Option<impl Read + Send + 'static>) -> thread::JoinHandle<String> {
-    const KEEP: usize = 64 * 1024;
+    const KEEP: usize = 1024 * 1024;
     thread::spawn(move || {
         let mut kept = Vec::new();
         let mut part = [0u8; 8192];
