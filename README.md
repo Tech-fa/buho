@@ -67,7 +67,9 @@ Saved settings go in the OS app-data folder and override `config.json` inside th
 
 **Add app** on the home screen takes a project's `buho/` folder, whose `buho.json` lists what its setup asks for. Buho checks the file, shows what it found, and gives the app its own page with a form per step. Secrets go in an encrypted file, with the key in the macOS Keychain or the Windows Credential Manager.
 
-This is the first part only: Buho cannot put an added app on a server yet. The file format and the plan are in [docs/deploy-apps](docs/deploy-apps/README.md), with [a sample to try](docs/deploy-apps/examples/ticket-runner/buho/buho.json).
+The app's **Server** step connects a Linux server you already have, from any provider, by IP address and SSH key. It checks the memory, disk, ports and that no other app runs there, and changes nothing on it.
+
+Buho cannot install an added app yet. The file format and the plan are in [docs/deploy-apps](docs/deploy-apps/README.md), with [a sample to try](docs/deploy-apps/examples/ticket-runner/buho/buho.json).
 
 ## Ticket runner
 

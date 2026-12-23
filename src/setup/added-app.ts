@@ -41,7 +41,21 @@ type AppView = {
   memoryMb: number;
   diskGb: number | null;
   ports: number[];
+  server: ServerView | null;
   steps: StepView[];
+};
+
+type ServerView = {
+  ip: string;
+  port: number;
+  user: string;
+  fingerprint: string;
+  system: string;
+  processor: string;
+  memory_mb: number;
+  disk_gb: number;
+  free_gb: number;
+  problems: string[];
 };
 
 /** Follows a newer view of the same step, without losing the section that is open. */
@@ -49,6 +63,7 @@ type Painter = (step: StepView) => void;
 
 const view = document.querySelector("#view-added-app") as HTMLElement;
 let painters = new Map<string, Painter>();
+let paintServer: (server: ServerView | null) => void = () => undefined;
 let shown = "";
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -85,17 +100,130 @@ function errorLine(): HTMLElement {
 }
 
 function paint(app: AppView): void {
+  paintServer(app.server);
   for (const step of app.steps) painters.get(step.id)?.(step);
 }
 
 function serverPanel(app: AppView): HTMLElement {
-  const { section } = panel("Server");
+  const { section, note } = panel("Server");
+  const problem = errorLine();
+  const say = (text: string) => (problem.textContent = text);
   const disk = app.diskGb ? ` and ${app.diskGb} GB of disk` : "";
+  const facts = el("table", "", "dns");
+  const missing = errorLine();
+  missing.classList.add("app-instructions");
+
+  const input = (name: string, label: string, type: InputType, placeholder: string, help = "") =>
+    field(
+      "server",
+      { name, label, type, placeholder, help, choices: [], required: false, value: "", hasValue: false },
+      say,
+    );
+  const ip = input("ip", "IP address", "text", "203.0.113.10");
+  const user = input("user", "User name", "text", "root", "root, or a user that can use sudo without a password.");
+  const port = input("port", "SSH port", "number", "22");
+  const key = input("key", "Private key", "secretFile", "");
+  const form = el("form");
+  form.noValidate = true;
+  const connect = el("button", "", "primary");
+  connect.type = "submit";
+  const check = button("Check again", () => void change(check, "Checking…", "check_app_server"));
+  let sure = false;
+  const disconnect = button("", () => {
+    if (sure) {
+      void change(disconnect, "Disconnecting…", "disconnect_app_server");
+    } else {
+      sure = true;
+      disconnect.textContent = "Yes, forget this server and its key";
+    }
+  });
+  const actions = el("div", "", "actions");
+  actions.append(connect, check, disconnect);
+  form.append(missing, ip.node, user.node, port.node, key.node, problem, actions);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void change(connect, "Connecting…", "connect_app_server", {
+      ip: ip.read() ?? "",
+      user: user.read() ?? "",
+      port: port.read() ?? "",
+      keyPath: key.read() ?? "",
+    });
+  });
+
+  async function change(
+    pressed: HTMLButtonElement,
+    busy: string,
+    command: string,
+    extra: Record<string, unknown> = {},
+  ): Promise<void> {
+    say("");
+    const label = pressed.textContent;
+    pressed.textContent = busy;
+    connect.disabled = check.disabled = disconnect.disabled = true;
+    try {
+      const next = await invoke<AppView>(command, { id: app.id, ...extra });
+      painted = ""; // the fields show what was saved
+      if (shown === app.id) paint(next);
+    } catch (error) {
+      logError("server", error);
+      pressed.textContent = label;
+      say(String(error));
+    } finally {
+      connect.disabled = check.disabled = disconnect.disabled = false;
+    }
+  }
+
+  let painted = "";
+  paintServer = (server) => {
+    connect.textContent = server ? "Save and check" : "Connect";
+    check.textContent = "Check again";
+    disconnect.textContent = "Disconnect";
+    sure = false;
+    check.hidden = disconnect.hidden = facts.hidden = !server;
+    note.textContent = server && !server.problems.length ? "Connected" : "";
+    missing.textContent = server?.problems.join("\n") ?? "";
+    setSectionState(section, server ? "done" : "todo"); // a problem on the panel shows as "Needs attention"
+    facts.replaceChildren();
+    if (server) {
+      const rows = [
+        ["System", `${server.system}, ${server.processor}`],
+        ["Memory", `${server.memory_mb} MB`],
+        ["Disk", `${server.disk_gb} GB, ${server.free_gb} GB free`],
+        ["Identity", server.fingerprint],
+      ];
+      for (const [name, value] of rows) {
+        const row = facts.insertRow();
+        const head = el("th", name);
+        head.scope = "row";
+        row.append(head);
+        row.insertCell().textContent = value;
+      }
+    }
+    // Saving a form elsewhere must not wipe what is being typed here.
+    const address = JSON.stringify(server && [server.ip, server.port, server.user]);
+    if (address === painted) return;
+    painted = address;
+    const show = (target: Field, value: string) =>
+      target.paint({
+        name: "", label: "", type: "text", help: "", placeholder: "", choices: [], required: false,
+        value, hasValue: server !== null,
+      });
+    show(ip, server?.ip ?? "");
+    show(user, server?.user ?? "");
+    show(port, server ? String(server.port) : "");
+    show(key, "");
+  };
   section.append(
-    el("p", `This app needs ${app.memoryMb} MB of memory${disk}, with ports ${app.ports.join(", ")} free.`),
-    el("p", "This version of Buho cannot connect a server to an added app yet. You can fill in the forms now.", "callout"),
+    el(
+      "p",
+      "Any Linux server you can sign in to with SSH, from any provider. " +
+        `This app needs ${app.memoryMb} MB of memory${disk}, with ports ${app.ports.join(", ")} free.`,
+    ),
+    el("p", "Connecting only looks at the server. Nothing there is changed.", "hint"),
+    facts,
+    form,
   );
-  setSectionState(section, "info");
+  paintServer(app.server);
   return section;
 }
 
@@ -200,7 +328,7 @@ function copyTable(step: StepView): { node: HTMLElement; paint: Painter } {
     paint: (next) =>
       next.copy.forEach((item, index) => {
         const { value, action } = cells[index];
-        value.textContent = item.value ?? "Shown once the app has a server";
+        value.textContent = item.value ?? "Shown once a server is connected";
         action.replaceChildren();
         if (item.value === null) return;
         const text = item.value;
@@ -282,7 +410,7 @@ function formPanel(appId: string, step: StepView): HTMLElement {
     painted = answers;
     clear.hidden = next.state === "open";
     redo.textContent = next.state === "redo" ? "A value this step depends on changed. Check it and save again." : "";
-    note.textContent = next.state === "waiting" ? "Saved. Buho finishes this once the app has a server." : "";
+    note.textContent = next.state === "waiting" ? "Saved. This version of Buho cannot check it yet." : "";
     setSectionState(
       section,
       next.state === "done" ? "done" : next.state === "waiting" ? "info" : next.optional ? "optional" : "todo",
@@ -331,6 +459,7 @@ function header(title: string, summary: string): HTMLElement {
 async function show(appId: string): Promise<void> {
   shown = appId;
   painters = new Map();
+  paintServer = () => undefined;
   view.replaceChildren();
   const main = el("main", "", "setup");
   try {

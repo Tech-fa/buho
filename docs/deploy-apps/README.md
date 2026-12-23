@@ -1,7 +1,7 @@
 # Deploying any app with Buho
 
-Status: stage 1 of "Order of work" is built: adding an app, its form steps and its encrypted secrets. Nothing reaches a
-server yet. Fourss and ticket runner keep their own screens and code.
+Status: stage 1 of "Order of work" is built (adding an app, its forms, its encrypted secrets), and of stage 2 connecting a
+server you already have. Creating a DigitalOcean one is not. Nothing runs on the server yet, Buho only looks at it. Fourss and ticket runner keep their own screens and code.
 
 A project describes its setup in a file. Buho shows the steps, keeps the secrets and runs the work on the server.
 An AI agent, connected through MCP, writes the scripts. Buho saves them and runs them again without the agent.
@@ -19,7 +19,8 @@ Files here: [the schema](buho-app.schema.json) and [a complete sample](examples/
 
 1. **Add app**: choose the project's `buho/` folder. Buho checks the file and shows what it found.
 2. **Server**: always the first step, and Buho's own. A new DigitalOcean computer, or your own by IP address and
-   SSH key. One server per app.
+   SSH key. One server per app: Buho says so when another app is already there. The server's identity is saved at the
+   first connection, and a different one is refused later.
 3. **Connect an agent**: Buho shows the command that adds its MCP server to Claude Code, Cursor or another agent.
 4. The agent writes the script of a step and asks Buho to run it.
 5. **You approve** in Buho's window. Buho runs it, does the step's checks, and marks it done.

@@ -1,6 +1,6 @@
 //! Apps added from a project's `buho/` folder. Each has a folder in `<app data>/apps/<id>/`: a copy of the checked
 //! files (`app/`), what was answered (`state.json`) and the encrypted secrets (`secrets`, see vault.rs).
-//! Nothing here talks to a server yet. The page is never sent a secret, only whether one is saved.
+//! The only thing done on a server so far is looking at it (server_link.rs). The page is never sent a secret, only whether one is saved.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,10 +11,13 @@ use std::sync::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::app_file::{self, AppFile, Bundle, FormStep, InputType, Step};
+use crate::server_link::{self, Address, Found};
 use crate::vault::Vault;
 
 const APP_DIR: &str = "app";
 const STATE_FILE: &str = "state.json";
+/// The SSH key among the app's secrets. An input cannot have a dot in its name.
+const SERVER_KEY: &str = "server.key";
 
 pub struct Apps {
     dir: PathBuf,
@@ -31,6 +34,16 @@ struct Saved {
     /// Form steps that were saved, with what their `redoWhen` values were then (none: not known yet).
     #[serde(default)]
     done: BTreeMap<String, BTreeMap<String, Option<String>>>,
+    #[serde(default)]
+    server: Option<Server>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Server {
+    address: Address,
+    /// The server's known_hosts line. Every later connection must show the same identity.
+    host_line: String,
+    found: Found,
 }
 
 #[derive(Debug, Serialize)]
@@ -65,7 +78,17 @@ pub struct AppView {
     pub memory_mb: u32,
     pub disk_gb: Option<u32>,
     pub ports: Vec<u16>,
+    pub server: Option<ServerView>,
     pub steps: Vec<StepView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServerView {
+    #[serde(flatten)]
+    pub address: Address,
+    pub fingerprint: String,
+    #[serde(flatten)]
+    pub found: Found,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -239,8 +262,63 @@ impl Apps {
             memory_mb: app.server.memory_mb,
             disk_gb: app.server.disk_gb,
             ports: app.server.ports.clone(),
+            server: saved.server.map(|server| ServerView {
+                fingerprint: server_link::fingerprint(&server.host_line),
+                address: server.address,
+                found: server.found,
+            }),
             steps,
         })
+    }
+
+    /// Connects to a server the person already has, and saves it when that worked. The key is read from its file
+    /// here; an empty path uses the saved one, for a changed address or user name.
+    pub fn connect(&self, id: &str, address: Address, key_path: &str) -> Result<AppView, String> {
+        // Not held while connecting, which can take a while: the page can still be used.
+        let (_, app, saved) = self.open(id)?;
+        let key = if !key_path.is_empty() {
+            server_link::read_key(Path::new(key_path))?
+        } else if saved.server.is_some() {
+            self.server_key(id)?
+        } else {
+            return Err("Choose the private key file.".into());
+        };
+        // The same machine must still be the same one; another address is another machine.
+        let known = saved.server.as_ref().filter(|old| old.address.ip == address.ip && old.address.port == address.port);
+        let line = known.map_or("", |old| old.host_line.as_str());
+        let (found, host_line) = server_link::look(&address, &key, line, id, &app.server)?;
+
+        let _held = self.hold();
+        let (folder, _, mut saved) = self.open(id)?;
+        let mut secrets = self.vault.load(&self.dir, id)?;
+        secrets.insert(SERVER_KEY.into(), key);
+        self.vault.save(&self.dir, id, &secrets)?;
+        saved.server = Some(Server { address, host_line, found });
+        write_state(&folder, &saved)?;
+        self.view_held(id)
+    }
+
+    /// Looks at the saved server again.
+    pub fn check_server(&self, id: &str) -> Result<AppView, String> {
+        let (_, _, saved) = self.open(id)?;
+        let server = saved.server.ok_or("Connect a server first.")?;
+        self.connect(id, server.address, "")
+    }
+
+    /// Forgets the server and its key. Nothing on the server changes.
+    pub fn disconnect(&self, id: &str) -> Result<AppView, String> {
+        let _held = self.hold();
+        let (folder, _, mut saved) = self.open(id)?;
+        let mut secrets = self.vault.load(&self.dir, id)?;
+        secrets.remove(SERVER_KEY);
+        self.vault.save(&self.dir, id, &secrets)?;
+        saved.server = None;
+        write_state(&folder, &saved)?;
+        self.view_held(id)
+    }
+
+    fn server_key(&self, id: &str) -> Result<String, String> {
+        self.vault.load(&self.dir, id)?.remove(SERVER_KEY).ok_or_else(|| "Choose the private key file.".into())
     }
 
     /// Saves one form. A secret that is not in `answers` keeps its saved value; for a secret file the answer is
@@ -352,7 +430,15 @@ fn read_secret_file(path: &str) -> Result<String, String> {
 
 /// What a placeholder means now. None: not known yet, or a secret.
 fn value_of(app: &AppFile, saved: &Saved, name: &str) -> Option<String> {
-    // `server.ip`, `url.*` and `version.*` need a server.
+    let server = saved.server.as_ref().map(|server| &server.address);
+    if name == "server.ip" {
+        return server.map(|address| address.ip.clone());
+    }
+    if let Some(address) = name.strip_prefix("url.").and_then(|key| app.addresses.get(key)) {
+        // Always the plain address for now: HTTPS comes with the secure step.
+        return server.map(|server| format!("http://{}:{}", server.url_host(), address.port));
+    }
+    // `version.*` is looked up when the app is installed.
     let key = name.strip_prefix("input.")?;
     let input = app.inputs.get(key).filter(|input| !input.kind.is_secret())?;
     let value = saved.values.get(key).cloned().unwrap_or_else(|| input.default_text());
@@ -526,6 +612,73 @@ pub mod tests {
         apps.save_step("tickets", "github-app", given).unwrap();
         let kept = apps.vault.load(&apps.dir, "tickets").unwrap();
         assert_eq!(kept["githubAppKey"], "-----BEGIN KEY-----\nabc\n-----END KEY-----");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_server_fills_in_addresses_and_goes_away_with_its_key() {
+        let (dir, apps) = with_sample("server");
+        apps.save_step("tickets", "github-sign-in", answers(&SIGN_IN)).unwrap();
+        let address = Address::new("203.0.113.5", "", "").unwrap();
+        assert!(apps.connect("tickets", address.clone(), "").unwrap_err().contains("Choose the private key"));
+        assert!(apps.check_server("tickets").is_err());
+
+        // As connect() leaves it.
+        let (folder, _, mut saved) = apps.open("tickets").unwrap();
+        let found = Found {
+            system: "Ubuntu".into(),
+            processor: "x86_64".into(),
+            memory_mb: 2000,
+            disk_gb: 50,
+            free_gb: 40,
+            problems: vec![],
+        };
+        saved.server = Some(Server { address, host_line: String::new(), found });
+        write_state(&folder, &saved).unwrap();
+        let mut secrets = apps.vault.load(&apps.dir, "tickets").unwrap();
+        secrets.insert(SERVER_KEY.into(), "the-ssh-key".into());
+        apps.vault.save(&apps.dir, "tickets", &secrets).unwrap();
+
+        let view = apps.view("tickets").unwrap();
+        assert!(!serde_json::to_string(&view).unwrap().contains("the-ssh-key"));
+        let step = view.steps.iter().find(|step| step.id == "github-sign-in").unwrap();
+        assert_eq!(step.copy[0].value.as_deref(), Some("http://203.0.113.5:8000/api/auth/github/callback"));
+        // Saved before its callback address was known, so it has to be looked at again.
+        assert_eq!(step.state, StepState::Redo);
+        let view = apps.save_step("tickets", "github-sign-in", answers(&SIGN_IN)).unwrap();
+        assert_eq!(state(&view, "github-sign-in"), StepState::Done);
+        // Clearing a form leaves the server's key alone.
+        apps.clear_step("tickets", "github-sign-in").unwrap();
+        assert_eq!(apps.server_key("tickets").unwrap(), "the-ssh-key");
+        assert!(apps.disconnect("tickets").unwrap().server.is_none());
+        assert!(!dir.join("apps/tickets/secrets").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// See server_link's test of the same name.
+    #[test]
+    #[ignore = "needs an SSH server"]
+    fn a_real_server() {
+        let given = std::env::var("BUHO_TEST_SSH").unwrap();
+        let parts: Vec<&str> = given.splitn(3, ' ').collect();
+        let file = |name: &str| Path::new(parts[2]).join(name).display().to_string();
+        let at = |user: &str| Address::new(parts[0], parts[1], user).unwrap();
+        let (dir, apps) = with_sample("connect");
+        assert!(apps.connect("tickets", at("root"), &file("other")).is_err());
+        assert!(apps.view("tickets").unwrap().server.is_none() && !dir.join("apps/tickets/secrets").exists());
+        let first = apps.connect("tickets", at("root"), &file("key")).unwrap().server.unwrap();
+        // Another user with the saved key, on the machine Buho knows by now.
+        let second = apps.connect("tickets", at("deploy"), "").unwrap().server.unwrap();
+        assert_eq!((second.address.user.as_str(), &second.fingerprint), ("deploy", &first.fingerprint));
+        // What does not work changes nothing.
+        assert!(apps.connect("tickets", at("plain"), "").is_err());
+        let view = apps.check_server("tickets").unwrap();
+        assert_eq!(view.server.as_ref().unwrap().address.user, "deploy");
+        assert!(!fs::read_to_string(dir.join("apps/tickets/state.json")).unwrap().contains("PRIVATE KEY"));
+        if let Ok(out) = std::env::var("BUHO_TEST_VIEW") {
+            fs::write(out, serde_json::to_string(&view).unwrap()).unwrap();
+        }
+        assert!(apps.disconnect("tickets").unwrap().server.is_none());
         let _ = fs::remove_dir_all(dir);
     }
 

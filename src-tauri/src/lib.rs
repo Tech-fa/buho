@@ -16,6 +16,7 @@ mod llm_key;
 mod permissions;
 mod sandbox;
 mod server;
+mod server_link;
 mod settings;
 mod tabs;
 mod terminal;
@@ -1008,6 +1009,30 @@ fn clear_app_step(apps: tauri::State<apps::Apps>, id: String, step: String) -> R
     journal::logged("clear app step", apps.clear_step(&id, &step))
 }
 
+/// The private key is read from `key_path` in Rust; its text never passes through the page.
+#[tauri::command(async)]
+fn connect_app_server(
+    apps: tauri::State<apps::Apps>,
+    id: String,
+    ip: String,
+    port: String,
+    user: String,
+    key_path: String,
+) -> Result<apps::AppView, String> {
+    let connected = server_link::Address::new(&ip, &port, &user).and_then(|at| apps.connect(&id, at, &key_path));
+    journal::logged("connect app server", connected)
+}
+
+#[tauri::command(async)]
+fn check_app_server(apps: tauri::State<apps::Apps>, id: String) -> Result<apps::AppView, String> {
+    journal::logged("check app server", apps.check_server(&id))
+}
+
+#[tauri::command(async)]
+fn disconnect_app_server(apps: tauri::State<apps::Apps>, id: String) -> Result<apps::AppView, String> {
+    journal::logged("disconnect app server", apps.disconnect(&id))
+}
+
 #[tauri::command(async)]
 fn remove_app(apps: tauri::State<apps::Apps>, id: String) -> Result<(), String> {
     journal::logged("remove app", apps.remove(&id))
@@ -1137,6 +1162,9 @@ pub fn run() {
             clear_app_step,
             remove_app,
             open_app_link,
+            connect_app_server,
+            check_app_server,
+            disconnect_app_server,
             ticket_runner_state,
             save_ticket_runner,
             save_ticket_runner_domain,
