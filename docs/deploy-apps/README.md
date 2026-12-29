@@ -1,7 +1,7 @@
 # Deploying any app with Buho
 
 Status: stages 1 to 3 of "Order of work" are built, except creating a DigitalOcean server: for now you connect one you
-already have. The HTTPS step and the actions (stage 4) and the skill (stage 5) are not built. Fourss and ticket runner keep their own screens and code.
+already have. Of stage 4, HTTPS is built and the actions are not. The skill (stage 5) is not built. Fourss and ticket runner keep their own screens and code.
 
 A project describes its setup in a file. Buho shows the steps, keeps the secrets and runs the work on the server.
 An AI agent, connected through MCP, writes the scripts. Buho saves them and runs them again without the agent.
@@ -80,9 +80,17 @@ A `run` step needs at least one check, done by Buho and not by the agent:
 
 ### HTTPS
 
-An address has a `secureStep`. Before Buho runs that step it writes the `.env` as it will be with HTTPS: `{{url.web}}`
-becomes `https://<host>`, and entries with a `secure` value use it. When the step or its check fails, Buho puts the
-previous `.env` back and runs the step's `apply` action, so the app stays reachable on its old address.
+An address has a `secureStep`. Before that step Buho looks up the host and stops when it does not point at the server.
+It then writes the `.env` as it will be with HTTPS: `{{url.web}}` becomes `https://<host>`, and entries with a `secure`
+value use it. The step needs an `http` check of the address, which Buho does at the `https://` address.
+
+When the script or a check fails, or the person stops it, Buho puts the previous `.env` back and runs the approved script
+of the last run step before it again (the install), so the app stays reachable on its old address. That goes on when Buho
+is closed meanwhile. So the install script must apply a changed `.env`, and the HTTPS script must undo its own changes
+outside the app's folder, such as nginx. The step's `apply` action is not used yet.
+
+HTTPS is on only once the checks passed. When the domain changes later, the step is open again and the app stays at its old
+address until the step worked for the new one. With several addresses, all name the same `secureStep`.
 
 ## MCP
 
@@ -179,7 +187,7 @@ step, every variable of the compose file is in `env`. It never asks for a secret
 1. App file: read, check, "Add app", the card, form steps, encrypted secrets.
 2. Server step, taken from the ticket runner code and made general: any app id instead of `/opt/ticket-runner/`.
 3. MCP server, scripts, approval, runs, checks. **Test: ticket runner from the sample, on a spare server.**
-4. Actions: settings, backup, restore, update with undo. The HTTPS step.
+4. The HTTPS step (built). Actions: settings, backup, restore, update with undo.
 5. The skill.
 
 Later: private image registries, more server providers, several apps on one server, unattended updates.

@@ -36,7 +36,9 @@ but do not rely on it. Never write a secret into a script.
 - Start with set -euo pipefail. Ask nothing. It must be safe to run again, also after it stopped half way.
 - Touch only this app's folder, containers and volumes, and what the step names. Never delete data.
 - When something fails, print what helps to find out why and exit with an error.
-- Buho runs the step's checks itself afterwards; they decide whether the step is done.";
+- Buho runs the step's checks itself afterwards; they decide whether the step is done.
+- In the step that turns on HTTPS, .env already has the values for HTTPS. When the script or a check fails, Buho puts the \
+previous .env back and runs the approved script of the last run step before it again. So that script must also apply a changed .env.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +46,8 @@ pub enum RunState {
     WaitingForApproval,
     Running,
     Checking,
+    /// HTTPS did not work; Buho puts the previous settings back.
+    Undoing,
     /// Everything passed but a question only the person can answer.
     WaitingForConfirmation,
     Succeeded,
@@ -55,7 +59,7 @@ pub enum RunState {
 impl RunState {
     /// Buho is working on it.
     pub fn is_active(self) -> bool {
-        matches!(self, Self::Running | Self::Checking)
+        matches!(self, Self::Running | Self::Checking | Self::Undoing)
     }
 }
 
@@ -74,6 +78,15 @@ pub struct Run {
     pub checks: Vec<CheckResult>,
     #[serde(default)]
     pub stopping: bool,
+    /// In the step that turns on HTTPS: the host name of each address. Empty until the server is about to change.
+    #[serde(default)]
+    pub https: BTreeMap<String, String>,
+    /// The run on the server that puts the previous settings back.
+    #[serde(default)]
+    pub undo: Option<String>,
+    /// The previous settings are back.
+    #[serde(default)]
+    pub undone: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,16 +163,14 @@ fn run_step<'a>(app: &'a AppFile, id: &str) -> Result<&'a RunStep, String> {
         .ok_or_else(|| format!("There is no step {id} that runs a script."))
 }
 
-/// The step that turns on HTTPS needs its own handling of .env, which comes with the actions.
+/// The step that turns on HTTPS. Its script gets the `.env` as it is with HTTPS, and the previous one comes back when
+/// it fails.
 pub fn is_secure_step(app: &AppFile, id: &str) -> bool {
     app.addresses.values().any(|address| address.secure_step.as_deref() == Some(id))
 }
 
 /// Why a step cannot run now; empty when it can.
 pub fn blocked(app: &AppFile, saved: &Saved, step: &RunStep) -> String {
-    if is_secure_step(app, &step.id) {
-        return "This version of Buho cannot turn on HTTPS yet.".into();
-    }
     match &saved.server {
         None => return "Connect a server first.".into(),
         Some(server) if !server.found.problems.is_empty() => {
@@ -177,7 +188,36 @@ pub fn blocked(app: &AppFile, saved: &Saved, step: &RunStep) -> String {
             return format!("Finish \"{}\" first.", other.title());
         }
     }
+    if is_secure_step(app, &step.id) {
+        if new_hosts(app, saved, &step.id).is_none() {
+            return "Fill in the domain first.".into();
+        }
+        if undo_step(app, saved, &step.id).is_none() {
+            return "Finish the step that installs the app first.".into();
+        }
+    }
     String::new()
+}
+
+/// The host name of every address this step puts on HTTPS. None when one is not known yet.
+fn new_hosts(app: &AppFile, saved: &Saved, step: &str) -> Option<BTreeMap<String, String>> {
+    app.addresses
+        .iter()
+        .filter(|(_, address)| address.secure_step.as_deref() == Some(step))
+        .map(|(key, _)| Some((key.clone(), crate::apps::host_of(app, saved, key)?)))
+        .collect()
+}
+
+/// The step that is run again to give the app its previous settings: the last finished one before `step`.
+fn undo_step<'a>(app: &'a AppFile, saved: &Saved, step: &str) -> Option<&'a RunStep> {
+    app.steps
+        .iter()
+        .take_while(|other| other.id() != step)
+        .filter_map(|other| match other {
+            Step::Run(run) if saved.finished.contains(&run.id) => Some(run),
+            _ => None,
+        })
+        .last()
 }
 
 /// `.env` variables that hold a secret.
@@ -203,11 +243,13 @@ pub fn env(app: &AppFile, saved: &Saved, secrets: &Secrets) -> Vec<(String, Stri
         Some(("input", key)) if app.is_secret(name) => secrets.get(key).map(|text| text.replace('\n', "\\n")),
         _ => value_of(app, saved, name),
     };
+    let https = app.addresses.iter().any(|(key, address)| address.secure_step.is_some() && saved.https.contains_key(key));
     app.env
         .iter()
         .map(|(name, text)| {
             let text = match text {
                 EnvValue::Same(text) => text,
+                EnvValue::Secured(both) if https => &both.secure,
                 EnvValue::Secured(both) => &both.value,
             };
             // Once through the text, so that a value with {{ }} in it stays as it is.
@@ -340,6 +382,21 @@ fn reachable(saved: &Saved, port: u16) -> Result<(), String> {
     if open { Ok(()) } else { Err(format!("A firewall blocks port {port}. Open it at your server's provider.")) }
 }
 
+/// How a run ends that did not work.
+fn ended(run: &Run) -> RunState {
+    if run.stopping { RunState::Stopped } else { RunState::Failed }
+}
+
+/// What a script gets besides `.env`.
+fn extra(id: &str, app: &AppFile, saved: &Saved) -> Vec<(String, String)> {
+    let ip = saved.server.as_ref().map(|server| server.address.ip.clone()).unwrap_or_default();
+    let mut extra = vec![("BUHO_APP".to_string(), id.to_string()), ("BUHO_SERVER_IP".to_string(), ip)];
+    for name in app.addresses.keys() {
+        extra.push((format!("BUHO_HOST_{}", name.to_uppercase()), crate::apps::host_of(app, saved, name).unwrap_or_default()));
+    }
+    extra
+}
+
 /// What the background work of one run needs, as it was when the run started.
 struct Job {
     app: AppFile,
@@ -447,6 +504,9 @@ impl Apps {
             message: String::new(),
             checks: Vec::new(),
             stopping: false,
+            https: BTreeMap::new(),
+            undo: None,
+            undone: false,
         };
         if let Some(old) = saved.runs.insert(step.into(), run.clone()) {
             let _ = fs::remove_file(self.log_path(id, &old.id));
@@ -592,15 +652,18 @@ impl Apps {
     /// Changes a run that is still there and still at work; false when it is not.
     fn update(&self, id: &str, run: &str, change: impl FnOnce(&mut Run)) -> Result<bool, String> {
         let _held = self.hold();
-        let (folder, _, mut saved) = self.open(id)?;
+        let (folder, app, mut saved) = self.open(id)?;
         let Some(found) = saved.runs.values_mut().find(|known| known.id == run && known.state.is_active()) else {
             return Ok(false);
         };
         change(found);
-        let (step, state) = (found.step.clone(), found.state);
+        let (step, state, undone) = (found.step.clone(), found.state, found.undone);
         if state == RunState::Succeeded {
+            let https = found.https.clone();
             saved.finished.insert(step);
-        } else if !state.is_active() && state != RunState::WaitingForConfirmation {
+            saved.https.extend(https);
+            saved.settle_https(&app); // the domain may have changed while it ran
+        } else if !state.is_active() && state != RunState::WaitingForConfirmation && !undone {
             // Its settings may not have reached the app.
             saved.settings_changed = true;
         }
@@ -616,8 +679,15 @@ impl Apps {
                 self.decline(id, &known.step, "It was taken back.")?;
             }
             RunState::Checking => {
-                self.update(id, run, |run| run.state = RunState::Stopped)?;
+                self.update(id, run, |run| {
+                    if run.https.is_empty() {
+                        run.state = RunState::Stopped;
+                    } else {
+                        run.stopping = true; // `drive` puts the previous settings back after the checks
+                    }
+                })?;
             }
+            RunState::Undoing => return Err("Buho is putting the previous settings back. Wait for it.".into()),
             RunState::Running => {
                 self.update(id, run, |run| run.stopping = true)?;
                 let (_, _, saved) = self.open(id)?;
@@ -646,10 +716,7 @@ impl Apps {
         thread::spawn(move || {
             if let Err(message) = apps.drive(&id, &run, resumed) {
                 journal::write("app run", &message);
-                let _ = apps.update(&id, &run.id, |run| {
-                    run.state = if run.stopping { RunState::Stopped } else { RunState::Failed };
-                    run.message = message;
-                });
+                let _ = apps.fail(&id, &run.id, message, |_| ());
             }
         });
     }
@@ -696,12 +763,123 @@ impl Apps {
         Ok(Job { app: bundle.app, files, script, minutes })
     }
 
+    /// Ends a run that did not work. When it was turning on HTTPS, the previous settings go back first.
+    fn fail(&self, id: &str, run: &str, message: String, change: impl FnOnce(&mut Run)) -> Result<(), String> {
+        let mut undo = false;
+        self.update(id, run, |run| {
+            change(run);
+            run.message = message;
+            undo = !run.https.is_empty();
+            run.state = if undo { RunState::Undoing } else { ended(run) };
+        })?;
+        if undo { self.undo(id, run) } else { Ok(()) }
+    }
+
+    /// Runs the approved script of the install step again, with the `.env` from before HTTPS.
+    fn undo(&self, id: &str, run: &str) -> Result<(), String> {
+        let result = self.put_back(id, run);
+        self.update(id, run, |run| {
+            run.state = ended(run);
+            run.undone = result.is_ok();
+            run.message += &match &result {
+                Ok(()) => " Buho put the previous settings back, and the app answers at its previous address.".to_string(),
+                Err(message) => format!(" Buho could not put the previous settings back: {message} Run the install step again."),
+            };
+        })?;
+        Ok(())
+    }
+
+    /// The approved script that brings the app back when HTTPS does not work.
+    fn undo_script(&self, id: &str, app: &AppFile, saved: &Saved, step: &str) -> Result<(RunStep, String), String> {
+        let back = undo_step(app, saved, step).ok_or("Finish the step that installs the app first.")?;
+        saved
+            .approved
+            .get(&back.id)
+            .and_then(|approval| {
+                let text = self.script_text(id, &back.id, approval.version)?;
+                (script_hash(&back.id, &text, &app.digest) == approval.hash).then(|| (back.clone(), text))
+            })
+            .ok_or_else(|| {
+                format!("Run \"{}\" again first: Buho needs its approved script to go back when HTTPS does not work.", back.title)
+            })
+    }
+
+    fn put_back(&self, id: &str, run: &str) -> Result<(), String> {
+        let bundle = app_file::read_folder(&self.dir.join(id).join("app"))?;
+        let app = &bundle.app;
+        let mut run = self.find_run(id, run)?;
+        let (saved, secrets) = {
+            let _held = self.hold();
+            (self.open(id)?.2, self.vault.load(&self.dir, id)?)
+        };
+        let (step, script) = self.undo_script(id, app, &saved, &run.step)?;
+        // Saved before it starts, so Buho finds it again after it was closed.
+        let undo = match &run.undo {
+            Some(undo) => undo.clone(),
+            None => new_id()?,
+        };
+        self.update(id, &run.id, |run| run.undo = Some(undo.clone()))?;
+        run.undo = Some(undo.clone());
+
+        let server = saved.server.clone().ok_or("The server is no longer connected.")?;
+        let key = secrets.get(SERVER_KEY).ok_or("The server's key is missing.")?;
+        let target = Target { address: &server.address, key, host_line: &server.host_line, app: id };
+        let mut redactor = Redactor::new(secrets.values().map(String::as_str));
+        let files: Vec<_> = bundle.contents.iter().filter(|(name, _)| name != app_file::APP_FILE).cloned().collect();
+        let (env, extra) = (env(app, &saved, &secrets), extra(id, app, &saved));
+        let work =
+            Work { run: &undo, files: &files, env: &env, extra: &extra, script: &script, minutes: step.timeout_minutes.unwrap_or(DEFAULT_MINUTES) };
+        let mut last = String::new();
+        let mut there = false;
+        // The server may just be restarting.
+        for attempt in 0..8 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_secs(10));
+            }
+            let tried = match remote_run::follow(&target, &undo, 0) {
+                Ok((_, Progress::Missing)) => remote_run::start(&target, &work),
+                Ok(_) => Ok(()),
+                Err(message) => Err(message),
+            };
+            match tried {
+                Ok(()) => {
+                    there = true;
+                    break;
+                }
+                Err(message) => last = redactor.text(&message),
+            }
+        }
+        if !there {
+            return Err(last);
+        }
+        match self.follow(id, &run, &target, &mut redactor)? {
+            Some(0) => {}
+            Some(code) => return Err(format!("its script ended with the error code {code}.")),
+            None => return Ok(()),
+        }
+        let failed = run_checks(app, &saved, &step.checks, false, true).into_iter().find(|check| check.passed == Some(false));
+        failed.map_or(Ok(()), |check| Err(check.detail))
+    }
+
     fn drive(&self, id: &str, run: &Run, resumed: bool) -> Result<(), String> {
+        if run.state == RunState::Undoing {
+            return self.undo(id, &run.id);
+        }
         let job = self.job(id, run)?;
         if !resumed {
             self.prepare(id, &job.app)?;
         }
-        let (saved, secrets) = {
+        // Looked up before anything changes: a failed request for a certificate counts against a weekly limit.
+        let mut https = run.https.clone();
+        if !resumed && is_secure_step(&job.app, &run.step) {
+            let (_, _, saved) = self.open(id)?;
+            self.undo_script(id, &job.app, &saved, &run.step)?;
+            https = new_hosts(&job.app, &saved, &run.step).ok_or("Fill in the domain first.")?;
+            for address in https.keys() {
+                points_here(&job.app, &saved, address)?;
+            }
+        }
+        let (mut saved, secrets) = {
             let _held = self.hold();
             let (folder, _, mut saved) = self.open(id)?;
             if !resumed {
@@ -710,20 +888,15 @@ impl Apps {
             }
             (saved, self.vault.load(&self.dir, id)?)
         };
+        // From here on this is the app with HTTPS. It is saved only when the checks passed.
+        saved.https.extend(https.clone());
         let server = saved.server.clone().ok_or("Connect a server first.")?;
         let key = secrets.get(SERVER_KEY).ok_or("The server's key is missing. Connect it again.")?;
         let target = Target { address: &server.address, key, host_line: &server.host_line, app: id };
         let mut redactor = Redactor::new(secrets.values().map(String::as_str));
 
         if !resumed {
-            let mut extra = vec![
-                ("BUHO_APP".to_string(), id.to_string()),
-                ("BUHO_SERVER_IP".to_string(), server.address.ip.clone()),
-            ];
-            for name in job.app.addresses.keys() {
-                let host = crate::apps::host_of(&job.app, &saved, name).unwrap_or_default();
-                extra.push((format!("BUHO_HOST_{}", name.to_uppercase()), host));
-            }
+            let extra = extra(id, &job.app, &saved);
             let env = env(&job.app, &saved, &secrets);
             let work = Work {
                 run: &run.id,
@@ -733,6 +906,9 @@ impl Apps {
                 script: &job.script,
                 minutes: job.minutes,
             };
+            if !https.is_empty() && !self.update(id, &run.id, |run| run.https = https)? {
+                return Ok(());
+            }
             if let Err(message) = remote_run::start(&target, &work) {
                 // The connection may have ended just after the script started.
                 let there = remote_run::follow(&target, &run.id, 0);
@@ -745,16 +921,13 @@ impl Apps {
         let code = self.follow(id, run, &target, &mut redactor)?;
         let Some(code) = code else { return Ok(()) }; // replaced, or the app is gone
         if code != 0 {
-            self.update(id, &run.id, |run| {
-                run.exit = Some(code);
-                run.state = if run.stopping { RunState::Stopped } else { RunState::Failed };
-                run.message = if code == 124 && !run.stopping {
-                    format!("It took longer than {} minutes and was stopped.", job.minutes)
-                } else {
-                    format!("The script ended with the error code {code}.")
-                };
-            })?;
-            return Ok(());
+            let stopping = self.find_run(id, &run.id).is_ok_and(|run| run.stopping);
+            let message = if code == 124 && !stopping {
+                format!("It took longer than {} minutes and was stopped.", job.minutes)
+            } else {
+                format!("The script ended with the error code {code}.")
+            };
+            return self.fail(id, &run.id, message, |run| run.exit = Some(code));
         }
         if !self.update(id, &run.id, |run| {
             run.exit = Some(0);
@@ -763,11 +936,15 @@ impl Apps {
             return Ok(());
         }
         let checks = run_checks(&job.app, &saved, &run_step(&job.app, &run.step)?.checks, false, true);
+        if checks.iter().any(|check| check.passed == Some(false)) {
+            return self.fail(id, &run.id, "The script worked, but a check did not pass.".into(), |run| run.checks = checks);
+        }
+        // Someone stopped it while it was checked.
+        if self.find_run(id, &run.id).is_ok_and(|run| run.stopping && !run.https.is_empty()) {
+            return self.fail(id, &run.id, "It was stopped.".into(), |run| run.checks = checks);
+        }
         self.update(id, &run.id, |run| {
-            run.state = if checks.iter().any(|check| check.passed == Some(false)) {
-                run.message = "The script worked, but a check did not pass.".into();
-                RunState::Failed
-            } else if checks.iter().any(|check| check.passed.is_none()) {
+            run.state = if checks.iter().any(|check| check.passed.is_none()) {
                 RunState::WaitingForConfirmation
             } else {
                 RunState::Succeeded
@@ -780,8 +957,11 @@ impl Apps {
     /// Copies the output here until the script ends. None when nobody waits for this run any more.
     fn follow(&self, id: &str, run: &Run, target: &Target, redactor: &mut Redactor) -> Result<Option<i32>, String> {
         let path = self.log_path(id, &run.id);
-        write_file(&path, b"")?;
-        let mut kept = 0u64;
+        // The output of putting the settings back goes below that of the script that failed.
+        let remote = run.undo.as_deref().unwrap_or(&run.id);
+        let before = if run.undo.is_some() { fs::read(&path).unwrap_or_default() } else { Vec::new() };
+        write_file(&path, &before)?;
+        let mut kept = before.len() as u64;
         let mut append = |text: &str| -> Result<(), String> {
             if text.is_empty() || kept > MAX_LOG {
                 return Ok(());
@@ -794,6 +974,9 @@ impl Apps {
             }
             Ok(())
         };
+        if run.undo.is_some() {
+            append("\n[Buho puts the previous settings back.]\n")?;
+        }
         let mut offset = 0u64;
         let mut failures = 0u32;
         loop {
@@ -801,7 +984,7 @@ impl Apps {
             if !self.find_run(id, &run.id).is_ok_and(|run| run.state.is_active()) {
                 return Ok(None);
             }
-            let (data, progress) = match remote_run::follow(target, &run.id, offset) {
+            let (data, progress) = match remote_run::follow(target, remote, offset) {
                 Ok(found) => found,
                 Err(message) => {
                     // The script goes on without us.
@@ -928,8 +1111,6 @@ mod tests {
         with_server(&apps, vec!["It has 1 MB of memory.".into()]);
         apps.save_script("tickets", "install", "true", "x").unwrap();
         assert!(apps.request_run("tickets", "install").unwrap_err().contains("1 MB"));
-        apps.save_script("tickets", "https", "true", "x").unwrap();
-        assert!(apps.request_run("tickets", "https").unwrap_err().contains("HTTPS"));
         for step in ["domain", "nope", "../install"] {
             assert!(apps.save_script("tickets", step, "true", "x").is_err());
         }
@@ -937,6 +1118,91 @@ mod tests {
         assert!(apps.shown_password("tickets", "adminPassword").unwrap_err().contains("first step"));
         apps.save_step("tickets", "github-sign-in", answers(&SIGN_IN)).unwrap();
         assert!(apps.open("tickets").unwrap().2.settings_changed);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The sample with a server, a domain and an install that worked with an approved script.
+    fn installed(name: &str) -> (std::path::PathBuf, Arc<Apps>) {
+        let (dir, apps) = with_sample(name);
+        with_server(&apps, vec![]);
+        apps.save_step("tickets", "domain", answers(&[("domain", "example.com")])).unwrap();
+        apps.save_script("tickets", "install", "true\n", "x").unwrap();
+        apps.save_script("tickets", "https", "true\n", "x").unwrap();
+        let (folder, app, mut saved) = apps.open("tickets").unwrap();
+        let hash = apps.script("tickets", &app, &saved, "install").unwrap().hash;
+        saved.approved.insert("install".into(), Approval { hash, version: 1 });
+        saved.finished.insert("install".into());
+        write_state(&folder, &saved).unwrap();
+        (dir, Arc::new(apps))
+    }
+
+    #[test]
+    fn https_waits_for_the_domain_and_a_way_back() {
+        let (dir, apps) = with_sample("https-blocked");
+        with_server(&apps, vec![]);
+        apps.save_script("tickets", "https", "true", "x").unwrap();
+        assert!(apps.request_run("tickets", "https").unwrap_err().contains("Your domain"));
+        apps.save_step("tickets", "domain", answers(&[("domain", "example.com")])).unwrap();
+        assert!(apps.request_run("tickets", "https").unwrap_err().contains("installs the app"));
+        let _ = fs::remove_dir_all(dir);
+
+        let (dir, apps) = installed("https-ready");
+        assert_eq!(apps.request_run("tickets", "https").unwrap().state, RunState::WaitingForApproval);
+        // A newer script nobody approved does not take the place of the approved one.
+        apps.save_script("tickets", "install", "rm -rf /\n", "x").unwrap();
+        let (folder, app, mut saved) = apps.open("tickets").unwrap();
+        assert_eq!(apps.undo_script("tickets", &app, &saved, "https").unwrap().1, "true\n");
+        saved.approved.get_mut("install").unwrap().version = 2;
+        write_state(&folder, &saved).unwrap();
+        assert!(apps.undo_script("tickets", &app, &saved, "https").unwrap_err().contains("again first"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn https_counts_only_once_it_worked() {
+        let (dir, apps) = installed("https-state");
+        let look = |apps: &Apps| {
+            let (_, app, saved) = apps.open("tickets").unwrap();
+            let env: BTreeMap<_, _> = env(&app, &saved, &Secrets::new()).into_iter().collect();
+            (value_of(&app, &saved, "url.web").unwrap(), env["TICKET_RUNNER_BIND"].clone(), env["PUBLIC_URL"].clone())
+        };
+        let begin = |apps: &Apps| {
+            let run = apps.request_run("tickets", "https").unwrap();
+            let (folder, _, mut saved) = apps.open("tickets").unwrap();
+            let now = saved.runs.get_mut("https").unwrap();
+            now.state = RunState::Checking;
+            now.https = BTreeMap::from([("web".to_string(), "tickets.example.com".to_string())]);
+            write_state(&folder, &saved).unwrap();
+            run.id
+        };
+        let plain = ("http://203.0.113.5:8000".to_string(), "8000".to_string(), "http://203.0.113.5:8000".to_string());
+        // Stopped while it is checked: it ends only after the previous settings are back.
+        let run = begin(&apps);
+        assert!(apps.stop("tickets", &run).unwrap().state.is_active());
+        apps.update("tickets", &run, |run| run.state = RunState::Undoing).unwrap();
+        assert!(apps.stop("tickets", &run).unwrap_err().contains("previous settings"));
+        apps.update("tickets", &run, |run| {
+            run.undone = true;
+            run.state = ended(run);
+        })
+        .unwrap();
+        assert_eq!(apps.find_run("tickets", &run).unwrap().state, RunState::Stopped);
+        assert_eq!(look(&apps), plain);
+
+        let run = begin(&apps);
+        assert_eq!(look(&apps), plain);
+        apps.update("tickets", &run, |run| run.state = RunState::Succeeded).unwrap();
+        let secure = "https://tickets.example.com".to_string();
+        assert_eq!(look(&apps), (secure.clone(), "127.0.0.1:8000".into(), secure.clone()));
+        assert!(apps.open("tickets").unwrap().2.finished.contains("https"));
+
+        // Another domain: the app stays where it answers until HTTPS is turned on for the new one.
+        apps.save_step("tickets", "domain", answers(&[("domain", "example.org")])).unwrap();
+        assert!(!apps.open("tickets").unwrap().2.finished.contains("https"));
+        assert_eq!(look(&apps).0, secure);
+        apps.disconnect("tickets").unwrap();
+        with_server(&apps, vec![]);
+        assert_eq!(look(&apps), plain);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -949,6 +1215,107 @@ mod tests {
         assert_eq!(check_script("echo é\r\n\ttab\n").unwrap(), "echo é\n\ttab\n");
         let made = password(48).unwrap();
         assert!(made.len() == 48 && made != password(48).unwrap());
+    }
+
+    /// Against a real sshd that is also reachable on port 47581; see server_link's test a_real_server. HTTPS cannot
+    /// work there, so this is about the way back.
+    #[test]
+    #[ignore = "needs an SSH server"]
+    fn https_goes_back_on_a_real_server() {
+        use crate::server_link::Address;
+        use crate::vault::{Vault, tests::MemoryStore};
+        use std::time::Instant;
+
+        let given = std::env::var("BUHO_TEST_SSH").unwrap();
+        let parts: Vec<&str> = given.splitn(3, ' ').collect();
+        let dir = crate::apps::tests::temp_dir("https");
+        let project = dir.join("project");
+        let file = serde_json::json!({
+            "buho": 1, "id": "secure", "name": "Secure", "summary": "", "server": { "memoryMb": 512, "ports": [47581] },
+            "addresses": { "web": { "port": 47581, "host": "{{input.domain}}", "health": "/mode", "secureStep": "https" } },
+            "inputs": { "domain": { "label": "Domain", "type": "domain" } },
+            "env": { "MODE": { "value": "plain", "secure": "tls" }, "PUBLIC_URL": "{{url.web}}" },
+            "steps": [
+                { "id": "install", "title": "Install", "kind": "run", "instructions": "x", "timeoutMinutes": 2,
+                  "checks": [{ "type": "http", "address": "web" }] },
+                { "id": "domain", "title": "Domain", "kind": "form", "inputs": ["domain"], "required": ["domain"], "optional": true },
+                { "id": "https", "title": "HTTPS", "kind": "run", "instructions": "x", "after": ["domain"], "optional": true,
+                  "checks": [{ "type": "http", "address": "web" }] }
+            ]
+        });
+        write_file(&project.join("buho.json"), file.to_string().as_bytes()).unwrap();
+        let store = MemoryStore::default();
+        let open = |dir: &Path| Arc::new(Apps::new(dir, Vault::new(Box::new(store.clone())), Box::new(|_| ()), Box::new(|_| ())));
+        let apps = open(&dir);
+        apps.add(&project, &apps.preview(&project).unwrap().digest).unwrap();
+        let key = Path::new(parts[2]).join("key").display().to_string();
+        apps.connect("secure", Address::new(parts[0], parts[1], "root").unwrap(), &key).unwrap();
+
+        let start = |step: &str, script: &str| -> String {
+            apps.save_script("secure", step, script, "test").unwrap();
+            let asked = apps.request_run("secure", step).unwrap();
+            let (_, app, saved) = apps.open("secure").unwrap();
+            let hash = apps.script("secure", &app, &saved, step).unwrap().hash;
+            apps.start_step("secure", step, &hash).unwrap();
+            asked.id
+        };
+        let until = |apps: &Apps, run: &str, done: &dyn Fn(&Run, &str) -> bool| -> (Run, String) {
+            let begun = Instant::now();
+            loop {
+                let (now, log) = (apps.find_run("secure", run).unwrap(), apps.log("secure", run, 0, usize::MAX).0);
+                if done(&now, &log) {
+                    return (now, log);
+                }
+                assert!(begun.elapsed() < Duration::from_secs(90), "{now:?}\n{log}");
+                thread::sleep(Duration::from_millis(200));
+            }
+        };
+        let ended = |run: &Run, _: &str| !run.state.is_active();
+        let mode = || {
+            let url = format!("http://{}:47581/mode", parts[0]);
+            ureq::get(&url).call().unwrap().into_string().unwrap().trim().to_string()
+        };
+        const INSTALL: &str = "set -eu\nsleep 2\nmkdir -p www\necho \"$MODE $PUBLIC_URL\" >www/mode\npkill -f 'http.server 4758[1]' || true\nsetsid python3 -m http.server 47581 -d www >/dev/null 2>&1 &\nsleep 1\necho installed\n";
+        let (installed, log) = until(&apps, &start("install", INSTALL), &ended);
+        assert_eq!(installed.state, RunState::Succeeded, "{installed:?}\n{log}");
+        let plain = format!("plain http://{}:47581", parts[0]);
+        assert_eq!(mode(), plain);
+
+        // The name points elsewhere: nothing on the server is touched.
+        apps.save_step("secure", "domain", answers(&[("domain", "one.one.one.one")])).unwrap();
+        let (elsewhere, _) = until(&apps, &start("https", "echo never\n"), &ended);
+        assert!(elsewhere.message.contains("points at") && elsewhere.undo.is_none(), "{elsewhere:?}");
+        apps.save_step("secure", "domain", answers(&[("domain", "127.0.0.1.nip.io")])).unwrap();
+
+        // The script fails after it gave the app its new settings.
+        let change = "echo \"$MODE $PUBLIC_URL $BUHO_HOST_WEB\"; cp .env www/env\necho \"$MODE\" >www/mode\n";
+        let (failed, log) = until(&apps, &start("https", &format!("{change}exit 4\n")), &ended);
+        println!("{failed:?}\n{log}");
+        assert_eq!((failed.state, failed.exit, failed.undone), (RunState::Failed, Some(4), true));
+        assert!(log.contains("tls https://127.0.0.1.nip.io 127.0.0.1.nip.io") && log.contains("previous settings back.]\ninstalled"), "{log}");
+        assert_eq!(mode(), plain);
+        assert!(!apps.open("secure").unwrap().2.settings_changed);
+
+        // It is stopped.
+        let run = start("https", &format!("{change}sleep 1234\n"));
+        until(&apps, &run, &|_, log| log.contains("tls"));
+        apps.stop("secure", &run).unwrap();
+        let (stopped, _) = until(&apps, &run, &ended);
+        assert_eq!((stopped.state, stopped.undone, mode()), (RunState::Stopped, true, plain.clone()));
+
+        // The script works but nothing answers on 443, and Buho is closed while it goes back.
+        let run = start("https", change);
+        until(&apps, &run, &|run, _| run.state == RunState::Undoing && run.undo.is_some());
+        let copy = crate::apps::tests::temp_dir("https-again");
+        assert!(std::process::Command::new("cp").arg("-R").arg(dir.join("apps")).arg(&copy).status().unwrap().success());
+        let second = open(&copy);
+        second.resume();
+        let (failed, log) = until(&second, &run, &ended);
+        println!("{failed:?}\n{log}");
+        assert_eq!((failed.state, failed.undone, mode()), (RunState::Failed, true, plain));
+        assert!(second.open("secure").unwrap().2.https.is_empty());
+        let _ = fs::remove_dir_all(copy);
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// Against a real sshd that is also reachable on port 47580; see server_link's test of the same name.

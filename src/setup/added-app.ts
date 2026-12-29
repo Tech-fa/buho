@@ -57,6 +57,7 @@ type RunState =
   | "waiting_for_approval"
   | "running"
   | "checking"
+  | "undoing"
   | "waiting_for_confirmation"
   | "succeeded"
   | "failed"
@@ -374,6 +375,7 @@ const RUN_TEXT: Record<RunState, string> = {
   waiting_for_approval: "Your agent asks to run this script. Read it first.",
   running: "Running on your server. You can close Buho; it goes on.",
   checking: "The script ended. Checking that it worked…",
+  undoing: "HTTPS did not work. Putting the previous settings back…",
   waiting_for_confirmation: "It worked so far. Please answer the question below.",
   succeeded: "Done.",
   failed: "It did not work. Your agent can read the output and fix the script.",
@@ -459,10 +461,10 @@ function runPanel(appId: string, step: StepView): HTMLElement {
   const follow: Painter = (next) => {
     const state = next.run?.state;
     const waiting = state === "waiting_for_approval";
-    const active = state === "running" || state === "checking";
+    const active = state === "running" || state === "checking" || state === "undoing";
     runId = next.run?.id ?? "";
     note.textContent = next.state === "done" && (!state || state === "succeeded") ? "Done" : "";
-    const about = state && next.run?.stopping && active ? "Stopping…" : state ? RUN_TEXT[state] : "";
+    const about = state && next.run?.stopping && active && state !== "undoing" ? "Stopping…" : state ? RUN_TEXT[state] : "";
     const missing = next.script ? "" : "No script yet. Your agent writes it: see \"Your agent\".";
     status.textContent = next.blocked || about || missing || "Ready to run.";
     failed.textContent = state === "failed" ? (next.run?.message ?? "") : "";
@@ -512,7 +514,7 @@ function runPanel(appId: string, step: StepView): HTMLElement {
       decline.textContent = "Say no";
     }
     runShown = runId;
-    stop.hidden = !active || next.run?.stopping === true;
+    stop.hidden = !active || state === "undoing" || next.run?.stopping === true;
     yes.hidden = no.hidden = state !== "waiting_for_confirmation";
     enable();
     // Running a finished step again is not finished until that run is: the page moves on from finished steps.

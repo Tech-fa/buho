@@ -62,6 +62,9 @@ pub(crate) struct Saved {
     /// Steps whose `confirm` question was answered with yes.
     #[serde(default)]
     pub(crate) confirmed: BTreeSet<String>,
+    /// Addresses that are on HTTPS, with the host name their certificate is for.
+    #[serde(default)]
+    pub(crate) https: BTreeMap<String, String>,
     /// Answers changed after they were last sent to the server.
     #[serde(default)]
     pub(crate) settings_changed: bool,
@@ -454,6 +457,7 @@ impl Apps {
         saved.checked.remove(step);
         saved.confirmed.remove(step);
         saved.settings_changed |= new_secret || saved.values != before;
+        saved.settle_https(&app);
         if let Some(secrets) = &secrets {
             self.vault.save(&self.dir, id, secrets)?;
         }
@@ -476,6 +480,7 @@ impl Apps {
         saved.checked.remove(step);
         saved.confirmed.remove(step);
         saved.settings_changed = true;
+        saved.settle_https(&app);
         write_state(&folder, &saved)?;
         self.view_held(id)
     }
@@ -529,7 +534,18 @@ impl Saved {
         self.finished.clear();
         self.checked.clear();
         self.confirmed.clear();
+        self.https.clear();
         self.settings_changed = false;
+    }
+
+    /// Another host name needs another certificate: the step that turns on HTTPS is open again.
+    pub(crate) fn settle_https(&mut self, app: &AppFile) {
+        for (key, address) in &app.addresses {
+            let Some(step) = &address.secure_step else { continue };
+            if self.https.get(key).is_some_and(|host| host_of(app, self, key).as_ref() != Some(host)) {
+                self.finished.remove(step);
+            }
+        }
     }
 }
 
@@ -545,7 +561,10 @@ pub(crate) fn value_of(app: &AppFile, saved: &Saved, name: &str) -> Option<Strin
         return server.map(|address| address.ip.clone());
     }
     if let Some(address) = name.strip_prefix("url.").and_then(|key| app.addresses.get(key)) {
-        // Always the plain address for now: HTTPS comes with the secure step.
+        let key = name.strip_prefix("url.").unwrap_or_default();
+        if let Some(host) = saved.https.get(key).filter(|_| server.is_some() && address.secure_step.is_some()) {
+            return Some(format!("https://{host}"));
+        }
         return server.map(|server| format!("http://{}:{}", server.url_host(), address.port));
     }
     if let Some(name) = name.strip_prefix("version.") {

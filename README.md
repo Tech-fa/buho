@@ -18,7 +18,88 @@ The app's **Server** step connects a Linux server you already have, from any pro
 
 Then connect your AI agent under **Your agent**. It reads the app through Buho's MCP server and writes a script for each step. You read and approve each script in Buho, which runs it on the server, checks the result and keeps it for next time. The agent never gets a secret.
 
-Not there yet: HTTPS, updates, backups, and creating a DigitalOcean server for an added app. The file format and the plan are in [docs/deploy-apps](docs/deploy-apps/README.md), with [a sample to try](docs/deploy-apps/examples/ticket-runner/buho/buho.json).
+**HTTPS** is a step of the project. Buho checks that the domain points at the server, runs the step with the HTTPS settings, and opens the `https://` address to see that it works. When anything fails, it puts the previous settings back and runs the install script again, so the app stays reachable at its old address.
+
+Not there yet: updates, backups, and creating a DigitalOcean server for an added app.
+
+## Make your project work with Buho
+
+Do this in your project's repository. An AI agent can do it for you: give it a link to this section.
+
+**1. Publish a Docker image** on Docker Hub, public, with version tags like `1.2.3`. Buho installs the highest one; `latest` alone is not enough. Your app needs a health path that answers `200` without signing in.
+
+**2. Add a `buho/` folder** with these files:
+
+| File | What it is |
+| --- | --- |
+| `buho.json` | What to ask, what to set, and the steps |
+| `docker-compose.yml` | Your app from its published image (`image:`, not `build:`) |
+| `install.sh` | Optional. Starts the app and waits for its health path. Without it, the person's agent writes the script |
+| `https.sh` | Optional. Puts HTTPS in front of the app |
+
+A small `buho.json` that installs an app and turns on HTTPS:
+
+```json
+{
+  "buho": 1,
+  "id": "my-app",
+  "name": "My app",
+  "summary": "What it does, in one sentence.",
+  "server": { "memoryMb": 1900, "ports": [80, 443, 8000] },
+  "files": ["docker-compose.yml", "install.sh", "https.sh"],
+  "addresses": {
+    "web": { "port": 8000, "host": "{{input.host}}", "health": "/api/health", "secureStep": "https", "open": true }
+  },
+  "inputs": {
+    "host": { "label": "Address", "type": "domain", "placeholder": "app.example.com" }
+  },
+  "generated": {
+    "dbPassword": { "length": 32, "keep": "forever", "why": "The database was created with it." }
+  },
+  "env": {
+    "APP_VERSION": "{{version.app}}",
+    "POSTGRES_PASSWORD": "{{generated.dbPassword}}",
+    "PUBLIC_URL": "{{url.web}}",
+    "APP_BIND": { "value": "8000", "secure": "127.0.0.1:8000" }
+  },
+  "versions": { "app": { "image": "my-name/my-app" } },
+  "steps": [
+    {
+      "id": "install", "title": "Install", "kind": "run", "script": "install.sh",
+      "instructions": "Install Docker when missing, start docker-compose.yml, and wait until http://127.0.0.1:8000/api/health answers 200.",
+      "checks": [{ "type": "http", "address": "web" }]
+    },
+    {
+      "id": "domain", "title": "Your address", "kind": "form", "optional": true, "after": ["install"],
+      "help": "Add an A record for this name that points at your server.",
+      "copy": [{ "label": "Value", "value": "{{server.ip}}" }],
+      "inputs": ["host"], "required": ["host"],
+      "checks": [{ "type": "dns", "address": "web" }, { "type": "port", "port": 80 }, { "type": "port", "port": 443 }]
+    },
+    {
+      "id": "https", "title": "Turn on HTTPS", "kind": "run", "optional": true, "after": ["domain"], "script": "https.sh",
+      "instructions": "Put nginx with a Let's Encrypt certificate for $BUHO_HOST_WEB in front of 127.0.0.1:8000, and start the app again with the new .env.",
+      "checks": [{ "type": "http", "address": "web" }]
+    }
+  ]
+}
+```
+
+**3. Follow these rules:**
+
+- **Settings come from `.env`.** Buho writes it from `env`. Pass it to your app with `env_file: .env`, and publish the port as `"${APP_BIND:-8000}:8000"`.
+- **Never put a secret in the folder.** Ask for it (`"type": "secret"`) or let Buho make it (`generated`). Use `"keep": "forever"` when losing it loses data.
+- **Scripts are safe to run twice.** They start with `set -euo pipefail`, ask nothing and never print `.env`. Buho runs the install script again to apply changed settings and to go back when HTTPS fails, so it must apply a changed `.env`.
+- **For HTTPS, use `{"value": …, "secure": …}`** for settings that differ. The `secure` value is used once HTTPS is on. The script leaves `.env` alone, and undoes its own changes to nginx when it fails.
+
+**4. Check the folder.** Choose it with **Add app** in Buho, which lists every mistake. Or, in this repository:
+
+```bash
+cd src-tauri
+BUHO_FOLDER=/path/to/project/buho cargo test --lib check_a_folder -- --ignored
+```
+
+Every field is explained in [docs/deploy-apps](docs/deploy-apps/README.md), and in [the schema](docs/deploy-apps/buho-app.schema.json) for editors and agents. [Ticket runner](docs/deploy-apps/examples/ticket-runner/buho/buho.json) is a longer example.
 
 ## Ticket runner
 

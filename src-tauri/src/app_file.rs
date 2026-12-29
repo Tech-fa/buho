@@ -576,6 +576,15 @@ fn problems(app: &AppFile) -> Vec<String> {
         if let Some(step) = &address.secure_step {
             need(run_ids.contains(step.as_str()), format!("addresses.{key}: secureStep {step} is not a run step."));
             need(address.host.is_some(), format!("addresses.{key}: secureStep needs a host."));
+            // The `secure` values of env are used all at once, so HTTPS is turned on for all addresses at once.
+            let first = app.addresses.values().find_map(|other| other.secure_step.as_ref());
+            need(first == Some(step), format!("addresses.{key}: every address must name the same secureStep."));
+            if let Some(Step::Run(run)) = app.steps.iter().find(|other| other.id() == step) {
+                let asked = run.checks.iter().any(|check| matches!(check, Check::Http { address } if address == key));
+                need(asked, format!("{step}: needs an http check of the address {key}, so Buho can tell that HTTPS works."));
+                let confirm = run.checks.iter().any(|check| matches!(check, Check::Confirm { .. }));
+                need(!confirm, format!("{step}: a step that turns on HTTPS cannot have a confirm check."));
+            }
         }
     }
 
@@ -690,6 +699,16 @@ pub mod tests {
 
     fn error(value: &Value) -> String {
         parse(value.to_string().as_bytes()).err().unwrap_or_default()
+    }
+
+    /// Checks a project's folder from the command line, as "Add app" does:
+    /// BUHO_FOLDER=/path/to/project/buho cargo test --lib check_a_folder -- --ignored
+    #[test]
+    #[ignore = "needs BUHO_FOLDER"]
+    fn check_a_folder() {
+        if let Err(message) = read_folder(Path::new(&std::env::var("BUHO_FOLDER").unwrap())) {
+            panic!("{message}");
+        }
     }
 
     #[test]
