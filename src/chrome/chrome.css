@@ -32,19 +32,6 @@ body,
   height: 100%;
 }
 
-body.workspace-open {
-  overflow: hidden;
-}
-
-body.workspace-open .chrome-bar {
-  flex: 0 0 auto;
-  padding: 0.3rem 0.75rem;
-}
-
-body.workspace-open .chrome-title {
-  display: none;
-}
-
 #view-home {
   overflow: auto;
 }
@@ -55,13 +42,5 @@ body.workspace-open .chrome-title {
 #view-added-app:not([hidden]) {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
-}
-
-#view-workspace:not([hidden]) {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  min-height: 0;
   overflow: hidden;
 }

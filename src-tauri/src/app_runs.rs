@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::app_file::{self, AppFile, Check, EnvValue, RunStep, Step};
+use crate::app_settings::{secret_key, variables};
 use crate::apps::{AppView, Apps, SERVER_KEY, Saved, value_of, write_file, write_state};
 use crate::remote_run::{self, Progress, Redactor, Target, Work};
 use crate::vault::Secrets;
@@ -180,7 +181,7 @@ pub fn blocked(app: &AppFile, saved: &Saved, step: &RunStep) -> String {
 }
 
 /// `.env` variables that hold a secret.
-pub fn secret_names(app: &AppFile) -> Vec<String> {
+pub fn secret_names(app: &AppFile, saved: &Saved) -> Vec<String> {
     app.env
         .iter()
         .filter(|(_, value)| {
@@ -191,11 +192,12 @@ pub fn secret_names(app: &AppFile) -> Vec<String> {
             app_file::placeholders(text).unwrap_or_default().iter().any(|name| app.is_secret(name))
         })
         .map(|(name, _)| name.clone())
+        .chain(variables(app, saved).into_iter().filter(|own| own.variable.secret && !own.replaced).map(|own| own.name))
         .collect()
 }
 
 /// The values of `.env`. An answer that was not given is empty.
-fn env(app: &AppFile, saved: &Saved, secrets: &Secrets) -> Vec<(String, String)> {
+pub fn env(app: &AppFile, saved: &Saved, secrets: &Secrets) -> Vec<(String, String)> {
     let value = |name: &str| match name.split_once('.') {
         Some(("generated", _)) => secrets.get(name).cloned(),
         Some(("input", key)) if app.is_secret(name) => secrets.get(key).map(|text| text.replace('\n', "\\n")),
@@ -220,6 +222,14 @@ fn env(app: &AppFile, saved: &Saved, secrets: &Secrets) -> Vec<(String, String)>
             }
             (name.clone(), out + rest)
         })
+        .chain(variables(app, saved).into_iter().filter(|own| !own.replaced).map(|own| {
+            let value = if own.variable.secret {
+                secrets.get(&secret_key(&own.name)).cloned().unwrap_or_default()
+            } else {
+                own.variable.value
+            };
+            (own.name, value)
+        }))
         .collect()
 }
 
@@ -381,7 +391,7 @@ impl Apps {
         let names = |name: &String| {
             text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|word| word == name)
         };
-        let secrets = secret_names(app).into_iter().filter(names).collect();
+        let secrets = secret_names(app, saved).into_iter().filter(names).collect();
         Some(ScriptView { version, hash, summary: note.summary, saved: note.saved, text, approved, previous, secrets })
     }
 
@@ -869,7 +879,7 @@ mod tests {
         assert_eq!(env["GITHUB_APP_PRIVATE_KEY"], "line1\\nline2");
         assert_eq!(env["TICKET_RUNNER_VERSION"], "0.1.9");
         assert_eq!((env["GITHUB_CLIENT_ID"].as_str(), env["TICKET_RUNNER_BIND"].as_str()), ("", "8000"));
-        let secret = secret_names(&bundle.app);
+        let secret = secret_names(&bundle.app, &saved);
         assert!(secret.contains(&"POSTGRES_PASSWORD".to_string()) && !secret.contains(&"PUBLIC_URL".to_string()));
     }
 

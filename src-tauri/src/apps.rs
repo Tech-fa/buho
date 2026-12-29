@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_file::{self, AppFile, Bundle, FormStep, InputType, Step};
 use crate::app_runs::{self, Approval, CheckResult, Run, RunState, ScriptView};
+use crate::app_settings::{Variable, VariableView, variables};
 use crate::server_link::{self, Address, Found};
 use crate::vault::Vault;
 
@@ -41,6 +42,9 @@ pub(crate) struct Saved {
     pub(crate) done: BTreeMap<String, BTreeMap<String, Option<String>>>,
     #[serde(default)]
     pub(crate) server: Option<Server>,
+    /// Added by the person to what the project's file sets.
+    #[serde(default)]
+    pub(crate) variables: BTreeMap<String, Variable>,
     /// Image versions the app was installed with.
     #[serde(default)]
     pub(crate) versions: BTreeMap<String, String>,
@@ -109,6 +113,7 @@ pub struct AppView {
     pub server: Option<ServerView>,
     /// The installed app does not have the newest answers.
     pub settings_changed: bool,
+    pub variables: Vec<VariableView>,
     /// Passwords Buho made that the person needs: name and what it is for.
     pub passwords: Vec<(String, String)>,
     pub steps: Vec<StepView>,
@@ -224,7 +229,7 @@ impl Apps {
     }
 
     /// The id comes from the page and becomes a path.
-    fn folder(&self, id: &str) -> Result<PathBuf, String> {
+    pub(crate) fn folder(&self, id: &str) -> Result<PathBuf, String> {
         let folder = self.dir.join(id);
         if app_file::is_id(id) && folder.is_dir() {
             Ok(folder)
@@ -333,10 +338,11 @@ impl Apps {
                 found: server.found.clone(),
             }),
             settings_changed: saved.settings_changed && !saved.finished.is_empty(),
+            variables: variables(&app, &saved),
             passwords: app
                 .generated
                 .iter()
-                .filter(|_| !saved.finished.is_empty())
+                .filter(|_| !saved.approved.is_empty()) // made when the first script ran
                 .filter_map(|(name, made)| Some((name.clone(), made.show.clone()?)))
                 .collect(),
             steps,

@@ -313,10 +313,11 @@ impl Input {
     }
 }
 
+/// Shorter ones cannot be hidden from a script's output without hiding ordinary words too.
+pub const SHORTEST_SECRET: usize = 8;
+
 /// An answer in the form it is saved in, or why it is refused. The message never repeats a secret.
 pub fn clean(input: &Input, answer: &str) -> Result<String, String> {
-    /// Shorter ones cannot be hidden from a script's output without hiding ordinary words too.
-    const SHORTEST_SECRET: usize = 8;
     let label = &input.label;
     let text = answer.trim().replace("\r\n", "\n");
     if text.len() > 64 * 1024 || text.contains('\0') {

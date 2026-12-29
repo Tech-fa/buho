@@ -17,7 +17,6 @@ pub const TICKET_RUNNER_INSTANCE_ID: &str = "ticket-runner-default";
 pub enum InstanceStatus {
     NotInstalled,
     Deploying,
-    Running,
     Error,
 }
 

@@ -27,8 +27,7 @@ export type CatalogView = {
 
 export type Route =
   | { name: "home" }
-  | { name: "setup"; instanceId: InstanceId }
-  | { name: "workspace"; instanceId?: InstanceId };
+  | { name: "setup"; instanceId: InstanceId };
 
 export const FOURSS_PRODUCT_ID = "fourss";
 export const FOURSS_INSTANCE_ID = "fourss-default";

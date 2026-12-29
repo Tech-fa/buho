@@ -347,8 +347,7 @@ select:focus-visible {
   height: 1rem;
 }
 
-.error,
-.field-error {
+.error {
   min-height: 1.2rem;
   margin: 0.45rem 0 0;
   color: var(--color-error);
@@ -370,7 +369,6 @@ footer {
   margin-top: 1rem;
 }
 
-#cli,
 .remove {
   margin-top: 0.75rem;
 }
@@ -379,10 +377,6 @@ footer {
   margin: 0.75rem 0 0;
   font-size: 0.85rem;
   color: var(--color-base-500);
-}
-
-#add-row {
-  margin-bottom: 0.75rem;
 }
 
 .checklist {
@@ -609,6 +603,15 @@ footer {
   overflow-wrap: anywhere;
 }
 
+.server-logs {
+  max-height: 60vh;
+}
+
+.server-logs .log-from {
+  color: var(--color-base-content);
+  opacity: 0.6;
+}
+
 .diff-added {
   background: #dcfce7;
 }
@@ -644,4 +647,9 @@ footer {
   display: flex;
   gap: 0.75rem;
   align-items: center;
+}
+
+.app-row-actions {
+  margin-top: 0;
+  justify-content: flex-end;
 }

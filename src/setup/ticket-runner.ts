@@ -5,10 +5,11 @@ import { listen } from "@tauri-apps/api/event";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { logError } from "../log";
 import { mountSections, setSectionState, type SectionState } from "./sections";
-import { TOKEN_URL, type RegionChoice } from "./types";
+import { RESEND_URL, TOKEN_URL, type RegionChoice } from "./types";
 
 const GITHUB_OAUTH_NEW_URL = "https://github.com/settings/applications/new";
 const GITHUB_APP_NEW_URL = "https://github.com/settings/apps/new";
+const RESEND_DOMAINS_URL = "https://resend.com/domains";
 const READY = "Ticket runner is ready.";
 
 type TicketRunnerView = {
@@ -37,10 +38,13 @@ type TicketRunnerView = {
   githubAppSlug: string;
   hasGithubAppPrivateKey: boolean;
   hasGithubWebhookSecret: boolean;
+  hasResendApiKey: boolean;
+  emailFromName: string;
+  emailFromAddress: string;
   oauthCallbackUrl: string;
   webhookUrl: string;
   autoUpdate: boolean;
-  /** Saved GitHub settings the server does not have yet. */
+  /** Saved settings the server does not have yet. */
   settingsPending: boolean;
 };
 
@@ -66,6 +70,9 @@ type TicketRunnerInput = Partial<{
   githubAppPrivateKey: string;
   githubAppPrivateKeyPath: string;
   githubWebhookSecret: string;
+  resendApiKey: string;
+  emailFromName: string;
+  emailFromAddress: string;
 }>;
 
 const $ = <T extends HTMLElement>(id: string): T => document.querySelector(`#${id}`) as T;
@@ -88,6 +95,15 @@ let updatesFor = "";
 let updatesLoading = false;
 let updatesError = "";
 let lastRunning = false;
+
+type LogLine = { time: string; source: "web" | "worker" | "db"; text: string };
+let logLines: LogLine[] = [];
+let logsMore = false;
+let logsLoading = false;
+/** The server and source the lines on screen belong to; "" when nothing was loaded yet. */
+let logsFor = "";
+/** Counts loads, so an answer for a source someone has left is dropped. */
+let logsAsked = 0;
 
 function text(id: string, value: string): void {
   const node = $(id);
@@ -139,6 +155,7 @@ function render(next: TicketRunnerView): void {
       ? "todo"
       : "optional",
   );
+  step("tr-email-panel", next.hasResendApiKey, next.emailFromAddress ? "todo" : "optional");
   // Installed but behind on settings: the update is still to do.
   step("tr-deploy-panel", next.installed && !next.settingsPending);
   step("tr-finished", false, "info");
@@ -238,6 +255,26 @@ function render(next: TicketRunnerView): void {
     ? "Saved. Leave empty to keep it"
     : "A secret you make up, also entered on GitHub";
 
+  // Email
+  text(
+    "tr-email-state",
+    next.hasResendApiKey
+      ? next.emailFromAddress
+        ? `Saved. Sends from ${next.emailFromAddress}.`
+        : "Saved. Without a sending address, only your own Resend account's email gets messages."
+      : next.emailFromAddress
+        ? "Saved. Still missing: API key."
+        : "Not set up. Ticket runner sends no email.",
+  );
+  showSaved($<HTMLInputElement>("tr-email-address"), next.emailFromAddress);
+  showSaved($<HTMLInputElement>("tr-email-name"), next.emailFromName);
+  $<HTMLInputElement>("tr-resend-key").placeholder = next.hasResendApiKey
+    ? "Saved. Leave empty to keep it"
+    : "Paste the key, it starts with re_";
+  $<HTMLButtonElement>("tr-clear-email").hidden = !next.hasResendApiKey && !next.emailFromAddress && !next.emailFromName;
+  $("tr-email-test").hidden = !next.hasResendApiKey;
+  $<HTMLButtonElement>("tr-send-test").disabled = busy;
+
   // Server
   const hasTarget = ownServer ? next.publicIp !== "" && next.hasSshKey : next.dropletId !== 0;
   text(
@@ -284,6 +321,11 @@ function render(next: TicketRunnerView): void {
     "tr-finished-detail",
     next.httpsReady ? `Open ${next.appUrl}.` : `Open ${next.appUrl}. Add your domain below to switch to HTTPS.`,
   );
+
+  // Logs: also before the install is finished, when they say why it does not start.
+  $("tr-logs-panel").hidden = !next.installed && !(hasTarget && next.publicIp !== "");
+  renderLogControls();
+  openLogs();
 
   // Domain
   $("tr-domain-panel").hidden = !next.installed;
@@ -443,6 +485,95 @@ async function loadUpdates(change?: boolean): Promise<void> {
   // The server may have updated itself: the version under Server comes from the saved state.
   if (updates?.version && view && updates.version !== view.version) {
     await refreshTicketRunner().catch((error: unknown) => logError("ticket runner", error));
+  }
+}
+
+const LOG_SOURCES = { web: "web", worker: "worker", db: "database" };
+
+function logsKey(): string {
+  return `${view?.publicIp}|${$<HTMLSelectElement>("tr-logs-source").value}`;
+}
+
+function renderLogControls(): void {
+  const blocked = logsLoading || !!view?.running;
+  $<HTMLButtonElement>("tr-logs-refresh").disabled = blocked;
+  const older = $<HTMLButtonElement>("tr-logs-older");
+  older.disabled = blocked;
+  older.hidden = !logsMore;
+  $("tr-logs").hidden = logLines.length === 0;
+  const count = `${logLines.length} line${logLines.length === 1 ? "" : "s"}`;
+  text(
+    "tr-logs-state",
+    logsLoading
+      ? "Reading from the server…"
+      : logsFor === "" || $("tr-logs-error").textContent
+        ? ""
+        : logLines.length === 0
+          ? "No logs yet."
+          : logsMore
+            ? `Showing the last ${count}.`
+            : `Showing all ${count}.`,
+  );
+}
+
+function logRow(line: LogLine): HTMLElement {
+  const row = document.createElement("div");
+  const from = document.createElement("span");
+  from.className = "log-from";
+  from.textContent = `${when(line.time)} ${LOG_SOURCES[line.source]}  `;
+  row.append(from, line.text);
+  return row;
+}
+
+/** Loads the first page when the logs step is on screen and shows nothing for this server yet. */
+function openLogs(): void {
+  const panel = $("tr-logs-panel");
+  if (panel.hidden || panel.classList.contains("section-off") || view?.running) return;
+  if (logsFor !== logsKey()) void loadLogs(false);
+}
+
+async function loadLogs(older: boolean): Promise<void> {
+  if (older && (logsLoading || logLines.length === 0)) return;
+  const asked = ++logsAsked;
+  const box = $("tr-logs");
+  if (!older && logsFor !== logsKey()) {
+    logLines = [];
+    logsMore = false;
+    box.replaceChildren();
+  }
+  logsFor = logsKey();
+  logsLoading = true;
+  setError("tr-logs-error", "");
+  renderLogControls();
+  const before = older ? logLines[0].time : "";
+  try {
+    const page = await invoke<{ lines: LogLine[]; hasMore: boolean }>("ticket_runner_logs", {
+      source: $<HTMLSelectElement>("tr-logs-source").value,
+      before,
+      seen: older ? logLines.filter((line) => line.time === before).length : 0,
+    });
+    if (asked !== logsAsked) return;
+    logsMore = page.hasMore;
+    logLines = older ? [...page.lines, ...logLines] : page.lines;
+    box.hidden = logLines.length === 0;
+    if (older) {
+      // Keep the line being read where it is; the older ones appear above it.
+      const fromEnd = box.scrollHeight - box.scrollTop;
+      box.prepend(...page.lines.map(logRow));
+      box.scrollTop = box.scrollHeight - fromEnd;
+    } else {
+      box.replaceChildren(...page.lines.map(logRow));
+      box.scrollTop = box.scrollHeight;
+    }
+  } catch (error) {
+    if (asked !== logsAsked) return;
+    logError("ticket runner logs", error);
+    setError("tr-logs-error", error);
+  } finally {
+    if (asked === logsAsked) {
+      logsLoading = false;
+      renderLogControls();
+    }
   }
 }
 
@@ -636,6 +767,43 @@ export function mountTicketRunner(): void {
     }),
   );
 
+  $("tr-create-resend").addEventListener("click", () => void invoke("open_external", { url: RESEND_URL }));
+  $("tr-resend-domains").addEventListener("click", () => void invoke("open_external", { url: RESEND_DOMAINS_URL }));
+  $("tr-save-email").addEventListener("click", () =>
+    guarded(async () => {
+      const key = $<HTMLInputElement>("tr-resend-key");
+      const input: TicketRunnerInput = {
+        emailFromAddress: $<HTMLInputElement>("tr-email-address").value,
+        emailFromName: $<HTMLInputElement>("tr-email-name").value,
+      };
+      if (key.value.trim()) input.resendApiKey = key.value;
+      text("tr-test-state", "");
+      setError("tr-test-error", "");
+      if (await save(input, "tr-email-error")) key.value = "";
+    }),
+  );
+  $("tr-clear-email").addEventListener("click", () =>
+    guarded(async () => {
+      if (!(await confirm("Remove the saved email settings? Ticket runner stops sending email after you update the server.", { title: "Ticket runner" }))) return;
+      await save({ resendApiKey: "", emailFromName: "", emailFromAddress: "" }, "tr-email-error");
+    }),
+  );
+  $("tr-send-test").addEventListener("click", () =>
+    guarded(async () => {
+      const to = $<HTMLInputElement>("tr-test-to").value.trim();
+      setError("tr-test-error", "");
+      text("tr-test-state", "Sending…");
+      try {
+        await invoke("send_ticket_runner_test_email", { to });
+        text("tr-test-state", `Sent to ${to}. If it does not arrive in a minute or two, look in the spam folder.`);
+      } catch (error) {
+        logError("ticket runner test email", error);
+        text("tr-test-state", "");
+        setError("tr-test-error", error);
+      }
+    }),
+  );
+
   $("tr-apply-settings").addEventListener("click", () =>
     guarded(async () => {
       const go = await confirm(
@@ -728,6 +896,12 @@ export function mountTicketRunner(): void {
   void listen("ticket-runner-status", () => {
     void refreshTicketRunner().catch((error: unknown) => logError("ticket runner", error));
   }).catch((error: unknown) => logError("ticket runner", error));
+
+  $("tr-logs-older").addEventListener("click", () => void loadLogs(true));
+  $("tr-logs-refresh").addEventListener("click", () => void loadLogs(false));
+  $("tr-logs-source").addEventListener("change", () => void loadLogs(false));
+  // The sidebar shows a step by changing its class.
+  new MutationObserver(openLogs).observe($("tr-logs-panel"), { attributes: true, attributeFilter: ["class"] });
 
   $("tr-recheck-domain").addEventListener("click", () => void checkDomain());
   $<HTMLInputElement>("tr-auto-update").addEventListener("change", (event) => {

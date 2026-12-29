@@ -73,6 +73,8 @@ type RunView = {
   log: string;
 };
 
+type Variable = { name: string; secret: boolean; value: string; replaced: boolean };
+
 type Connection = { url: string; token: string; problem: string };
 
 type AppView = {
@@ -84,6 +86,7 @@ type AppView = {
   ports: number[];
   server: ServerView | null;
   settingsChanged: boolean;
+  variables: Variable[];
   passwords: [string, string][];
   steps: StepView[];
 };
@@ -107,6 +110,7 @@ type Painter = (step: StepView) => void;
 const view = document.querySelector("#view-added-app") as HTMLElement;
 let painters = new Map<string, Painter>();
 let paintServer: (server: ServerView | null) => void = () => undefined;
+let paintVariables: (variables: Variable[]) => void = () => undefined;
 let paintNotes: (app: AppView) => void = () => undefined;
 let shown = "";
 
@@ -145,6 +149,7 @@ function errorLine(): HTMLElement {
 
 function paint(app: AppView): void {
   paintServer(app.server);
+  paintVariables(app.variables);
   paintNotes(app);
   for (const step of app.steps) painters.get(step.id)?.(step);
 }
@@ -715,6 +720,174 @@ function formPanel(appId: string, step: StepView): HTMLElement {
   return section;
 }
 
+function variablesPanel(app: AppView): HTMLElement {
+  const { section } = panel("Variables");
+  section.classList.add("app-variables");
+  const problem = errorLine();
+  const table = el("table", "", "dns");
+  const name = el("input");
+  const value = el("input");
+  const secret = el("input");
+  name.id = "added-variable-name";
+  name.placeholder = "RESEND_API_KEY";
+  value.id = "added-variable-value";
+  secret.id = "added-variable-secret";
+  secret.type = "checkbox";
+  name.autocomplete = "off";
+  value.autocomplete = "new-password";
+  name.spellcheck = value.spellcheck = false;
+  const nameLabel = el("label", "Name");
+  nameLabel.htmlFor = name.id;
+  const valueLabel = el("label", "Value");
+  valueLabel.htmlFor = value.id;
+  const secretLabel = el("label", "", "check");
+  secretLabel.append(secret, "Secret: never shown again, and hidden in script output");
+  const showType = () => (value.type = secret.checked ? "password" : "text");
+  secret.addEventListener("change", showType);
+  const reset = (): void => {
+    name.value = value.value = value.placeholder = "";
+    secret.checked = true;
+    showType();
+  };
+  const save = el("button", "Save variable", "primary");
+  save.type = "submit";
+
+  async function change(command: string, extra: Record<string, unknown>): Promise<boolean> {
+    problem.textContent = "";
+    save.disabled = true;
+    try {
+      const next = await invoke<AppView>(command, { id: app.id, ...extra });
+      if (shown === app.id) paint(next);
+      return true;
+    } catch (error) {
+      logError("variables", error);
+      problem.textContent = String(error);
+      return false;
+    } finally {
+      save.disabled = false;
+    }
+  }
+
+  const form = el("form");
+  const actions = el("div", "", "actions");
+  actions.append(save);
+  form.append(nameLabel, name, valueLabel, value, secretLabel, problem, actions);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const extra = { name: name.value, value: value.value, secret: secret.checked };
+    void change("set_app_variable", extra).then((saved) => {
+      if (saved) reset();
+    });
+  });
+
+  paintVariables = (variables) => {
+    table.hidden = !variables.length;
+    table.replaceChildren();
+    for (const item of variables) {
+      const row = table.insertRow();
+      const head = el("td", item.name);
+      const shownValue = item.replaced ? "The project sets this now" : item.secret ? "Secret, saved" : item.value || "(empty)";
+      const tools = el("div", "", "actions app-row-actions");
+      if (!item.replaced) {
+        const edit = button("Change", () => {
+          name.value = item.name;
+          secret.checked = item.secret;
+          showType();
+          value.value = item.value;
+          value.placeholder = item.secret ? "Leave empty to keep it" : "";
+          value.focus();
+        });
+        edit.setAttribute("aria-label", `Change ${item.name}`);
+        tools.append(edit);
+      }
+      let sure = false;
+      const remove = button("Remove", () => {
+        if (sure) {
+          void change("remove_app_variable", { name: item.name });
+        } else {
+          sure = true;
+          remove.textContent = "Yes, remove";
+          remove.setAttribute("aria-label", `Yes, remove ${item.name}`);
+        }
+      });
+      remove.setAttribute("aria-label", `Remove ${item.name}`);
+      tools.append(remove);
+      row.append(head);
+      row.insertCell().textContent = shownValue;
+      row.insertCell().append(tools);
+    }
+  };
+  reset();
+  paintVariables(app.variables);
+  section.append(
+    el("p", "Extra environment variables for this app, besides those its project already sets."),
+    el(
+      "p",
+      "They go into the app's .env the next time a script runs. The app sees them when its docker-compose.yml passes " +
+        "the file on (env_file: .env).",
+      "hint",
+    ),
+    table,
+    form,
+  );
+  setSectionState(section, "info");
+  return section;
+}
+
+function projectPanel(appId: string): HTMLElement {
+  const { section } = panel("Project file");
+  const problem = errorLine();
+  const holder = el("div");
+  const choose = button("Choose the newer folder", () => {
+    problem.textContent = "";
+    holder.replaceChildren();
+    void look().catch((error: unknown) => {
+      logError("app update", error);
+      problem.textContent = String(error);
+    });
+  });
+  async function look(): Promise<void> {
+    const path = await open({ directory: true, multiple: false, title: "Choose the project's buho folder" });
+    if (typeof path !== "string") return;
+    const update = await invoke<{ digest: string; changes: string[] }>("preview_app_update", { id: appId, path });
+    if (!update.changes.length) {
+      holder.replaceChildren(el("p", "Nothing changed: Buho already has this one.", "callout"));
+      return;
+    }
+    const list = el("ul");
+    list.append(...update.changes.map((change) => el("li", change)));
+    const apply = button(
+      "Use the newer files",
+      () => {
+        apply.disabled = true;
+        invoke("update_app_files", { id: appId, path, digest: update.digest }).then(
+          () => (shown === appId ? show(appId) : undefined),
+          (error: unknown) => {
+            logError("app update", error);
+            problem.textContent = String(error);
+            holder.replaceChildren();
+          },
+        );
+      },
+      "primary",
+    );
+    holder.replaceChildren(
+      el("p", "What is different:"),
+      list,
+      el("p", "Answers to removed questions are deleted. Scripts need your approval again.", "hint"),
+      apply,
+    );
+  }
+  section.append(
+    el("p", "When the project's buho.json or its files changed, load them here. Your answers, secrets and server stay."),
+    choose,
+    problem,
+    holder,
+  );
+  setSectionState(section, "info");
+  return section;
+}
+
 function removePanel(appId: string): HTMLElement {
   const { section } = panel("Remove");
   const problem = errorLine();
@@ -797,6 +970,7 @@ async function show(appId: string): Promise<void> {
   shown = appId;
   painters = new Map();
   paintServer = () => undefined;
+  paintVariables = () => undefined;
   paintNotes = () => undefined;
   view.replaceChildren();
   const main = el("main", "", "setup");
@@ -805,6 +979,7 @@ async function show(appId: string): Promise<void> {
     if (shown !== appId) return;
     main.append(header(app.name, app.summary), notes(app), serverPanel(app), agentPanel(app));
     for (const step of app.steps) main.append(step.kind === "form" ? formPanel(app.id, step) : runPanel(app.id, step));
+    main.append(variablesPanel(app));
   } catch (error) {
     if (shown !== appId) return;
     logError("open app", error);
@@ -812,6 +987,7 @@ async function show(appId: string): Promise<void> {
     section.append(el("p", String(error), "error app-instructions"));
     main.append(header(appId, ""), section);
   }
+  if (main.querySelector(".app-variables")) main.append(projectPanel(appId));
   main.append(removePanel(appId));
   view.replaceChildren(main);
   mountSections(view);

@@ -11,14 +11,12 @@ import {
 } from "./setup/deploy";
 import { mountAddedApp } from "./setup/added-app";
 import { mountTicketRunner, refreshTicketRunner } from "./setup/ticket-runner";
-import { bootWorkspace } from "./workspace/workspace";
 import "./styles.css";
 
 const summary = document.querySelector("#summary") as HTMLParagraphElement;
 
 bootChrome();
 bootHome();
-bootWorkspace();
 mountDeploy();
 mountTicketRunner();
 mountAddedApp();

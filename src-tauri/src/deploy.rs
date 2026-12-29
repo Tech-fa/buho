@@ -185,14 +185,6 @@ pub fn config_path(data_dir: &Path) -> PathBuf {
     data_dir.join(FILE_NAME)
 }
 
-pub fn load_config(data_dir: &Path) -> Option<DeploymentConfig> {
-    let path = config_path(data_dir);
-    if !path.is_file() {
-        return None;
-    }
-    read_config(&path).ok()
-}
-
 pub fn ensure_config(data_dir: &Path) -> Result<DeploymentConfig, String> {
     fs::create_dir_all(data_dir)
         .map_err(|err| format!("Could not create the app data folder: {err}"))?;
@@ -838,8 +830,10 @@ pub(crate) fn write_private_key(data_dir: &Path, private_key: &str) -> Result<Pa
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
+    // Already there: leave it, another ssh may be reading it right now.
+    let same = fs::read(&path).is_ok_and(|saved| saved == private_key.as_bytes());
     #[cfg(unix)]
-    {
+    if !same {
         use std::os::unix::fs::OpenOptionsExt;
         let mut file = fs::OpenOptions::new()
             .create(true)
@@ -852,7 +846,7 @@ pub(crate) fn write_private_key(data_dir: &Path, private_key: &str) -> Result<Pa
             .map_err(|err| err.to_string())?;
     }
     #[cfg(not(unix))]
-    {
+    if !same {
         fs::write(&path, private_key).map_err(|err| err.to_string())?;
     }
     // OpenSSH offers the .pub beside this file. A public key left from an

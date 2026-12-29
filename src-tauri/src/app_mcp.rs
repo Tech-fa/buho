@@ -319,9 +319,9 @@ fn get_run(apps: &Apps, app: &str, id: &str, after: u64) -> Result<Value, String
 fn get_app(apps: &Apps, id: &str) -> Result<Value, String> {
     let (_, app, saved) = apps.open(id)?;
     let view = apps.view(id)?;
-    let secret = app_runs::secret_names(&app);
+    let secret = app_runs::secret_names(&app, &saved);
     let env: serde_json::Map<String, Value> =
-        app.env.keys().map(|name| (name.clone(), json!(if secret.contains(name) { "secret" } else { "setting" }))).collect();
+        app.env.keys().chain(saved.variables.keys()).map(|name| (name.clone(), json!(if secret.contains(name) { "secret" } else { "setting" }))).collect();
     let addresses: serde_json::Map<String, Value> = app
         .addresses
         .iter()

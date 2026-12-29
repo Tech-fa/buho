@@ -4,7 +4,7 @@
   padding: 2rem 0 3rem;
 }
 
-.home-browser {
+.home-add {
   width: auto;
   margin-top: 1rem;
 }
@@ -66,11 +66,6 @@
 .status-pill.error {
   background: #fee2e2;
   color: #991b1b;
-}
-
-.home-actions {
-  display: flex;
-  gap: 0.5rem;
 }
 
 .home-review ul {

@@ -38,6 +38,11 @@ pub const READY: &str = "Ticket runner is ready.";
 /// GitHub pages the setup screen may open.
 pub const GITHUB_OAUTH_NEW_URL: &str = "https://github.com/settings/applications/new";
 pub const GITHUB_APP_NEW_URL: &str = "https://github.com/settings/apps/new";
+/// Where a sending domain is added and verified.
+pub const RESEND_DOMAINS_URL: &str = "https://resend.com/domains";
+const RESEND_SEND_URL: &str = "https://api.resend.com/emails";
+/// What ticket runner uses without EMAIL_FROM. Resend delivers it only to the Resend account's own address.
+const TEST_SENDER: &str = "Ticket Runner <onboarding@resend.dev>";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -65,6 +70,11 @@ pub struct TicketRunnerConfig {
     pub github_app_slug: String,
     pub github_app_private_key: String,
     pub github_webhook_secret: String,
+    /// RESEND_API_KEY: ticket runner emails project owners through Resend. Empty: it sends no email.
+    pub resend_api_key: String,
+    /// EMAIL_FROM, as a name and an address. No address: Resend's test sender.
+    pub email_from_name: String,
+    pub email_from_address: String,
     pub domain: String,
     pub https_ready: bool,
     pub installed: bool,
@@ -90,6 +100,9 @@ pub struct TicketRunnerInput {
     /// A .pem file chosen on this computer; read here, since the page cannot read files.
     pub github_app_private_key_path: Option<String>,
     pub github_webhook_secret: Option<String>,
+    pub resend_api_key: Option<String>,
+    pub email_from_name: Option<String>,
+    pub email_from_address: Option<String>,
 }
 
 /// What the page sees. Secrets are reported as present or not, never sent back. The break-glass password is
@@ -123,6 +136,9 @@ pub struct TicketRunnerView {
     pub github_app_slug: String,
     pub has_github_app_private_key: bool,
     pub has_github_webhook_secret: bool,
+    pub has_resend_api_key: bool,
+    pub email_from_name: String,
+    pub email_from_address: String,
     pub oauth_callback_url: String,
     pub webhook_url: String,
     pub auto_update: bool,
@@ -223,7 +239,92 @@ fn apply_input(config: &mut TicketRunnerConfig, input: TicketRunnerInput) -> Res
     if let Some(value) = input.github_webhook_secret {
         config.github_webhook_secret = checked_secret(&value, "The webhook secret")?;
     }
+    if let Some(value) = input.resend_api_key {
+        let value = checked_secret(&value, "The Resend API key")?;
+        if !value.is_empty() && !value.starts_with("re_") {
+            return Err("A Resend API key starts with re_. Copy it again from Resend.".into());
+        }
+        config.resend_api_key = value;
+    }
+    if let Some(value) = input.email_from_name {
+        config.email_from_name = sender_name(&value)?;
+    }
+    if let Some(value) = input.email_from_address {
+        let value = value.trim().to_ascii_lowercase();
+        if !value.is_empty() && (!deploy::acceptable_email(&value) || value.contains(['\'', '"', '<', '>', ',', '\\'])) {
+            return Err("Type the sending address in full, such as notify@example.com.".into());
+        }
+        config.email_from_address = value;
+    }
     Ok(())
+}
+
+/// The name people see on the email. It goes in front of <address> and, single-quoted, into .env.
+fn sender_name(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.chars().count() > 60
+        || value.chars().any(|c| c.is_control() || matches!(c, '\'' | '"' | '<' | '>' | ',' | ';' | ':' | '@' | '\\' | '(' | ')' | '[' | ']'))
+    {
+        return Err("The sender name can only have letters, numbers, spaces, dots and dashes, up to 60.".into());
+    }
+    Ok(value.to_string())
+}
+
+/// EMAIL_FROM: "Name <address>". Empty without an address: ticket runner then uses Resend's test sender.
+fn email_from(config: &TicketRunnerConfig) -> String {
+    if config.email_from_address.is_empty() {
+        return String::new();
+    }
+    let name = if config.email_from_name.is_empty() { "Ticket Runner" } else { &config.email_from_name };
+    format!("{name} <{}>", config.email_from_address)
+}
+
+/// Sends one email with the saved key and address, from this computer. Ticket runner ignores email that fails, so
+/// this is where a wrong key or an address Resend does not accept shows up.
+pub fn send_test_email(data_dir: &Path, to: &str) -> Result<(), String> {
+    send_email(RESEND_SEND_URL, &ensure_config(data_dir)?, to)
+}
+
+fn send_email(endpoint: &str, config: &TicketRunnerConfig, to: &str) -> Result<(), String> {
+    if config.resend_api_key.is_empty() {
+        return Err("Save the Resend API key first.".into());
+    }
+    let to = to.trim();
+    if !deploy::acceptable_email(to) {
+        return Err("Type the email address to send the test to.".into());
+    }
+    let from = match email_from(config) {
+        from if from.is_empty() => TEST_SENDER.to_string(),
+        from => from,
+    };
+    let sent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(20))
+        .redirects(0)
+        .build()
+        .post(endpoint)
+        .set("Authorization", &format!("Bearer {}", config.resend_api_key))
+        .send_json(json!({
+            "from": from,
+            "to": [to],
+            "subject": "Ticket runner test email",
+            "text": "Email from ticket runner works. Buho sent this test.",
+        }));
+    match sent {
+        Ok(response) if response.status() < 300 => Ok(()),
+        Ok(response) => Err(format!("Resend did not send it (it answered {}).", response.status())),
+        Err(ureq::Error::Status(code, response)) => {
+            let body: Value = serde_json::from_str(&response.into_string().unwrap_or_default()).unwrap_or_default();
+            let said: String = body["message"].as_str().unwrap_or_default().chars().take(300).collect();
+            Err(if code == 401 || said.to_lowercase().contains("api key is invalid") {
+                "Resend does not accept this API key. Create a new one and save it here.".into()
+            } else if said.is_empty() {
+                format!("Resend did not send it (it answered {code}).")
+            } else {
+                format!("Resend did not send it: {said}")
+            })
+        }
+        Err(_) => Err("Buho could not reach Resend. Check the internet connection, then try again.".into()),
+    }
 }
 
 /// Letters, digits, dot, dash and underscore; empty clears.
@@ -426,7 +527,7 @@ pub fn public_url(config: &TicketRunnerConfig) -> String {
 }
 
 /// A hash of the settings the server reads from its .env and that the page changes (GitHub sign-in, admin
-/// logins, the GitHub App). Nothing secret is kept: only this hash.
+/// logins, the GitHub App, email). Nothing secret is kept: only this hash.
 pub fn settings_fingerprint(config: &TicketRunnerConfig) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -442,6 +543,12 @@ pub fn settings_fingerprint(config: &TicketRunnerConfig) -> String {
     ] {
         hasher.update(value.as_bytes());
         hasher.update([0u8]);
+    }
+    // Only when set, so servers from before email was a setting are not asked to update for nothing.
+    for (key, value) in [("resend", &config.resend_api_key), ("from", &email_from(config))] {
+        if !value.is_empty() {
+            hasher.update(format!("{key}={value}\0"));
+        }
     }
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -478,6 +585,8 @@ pub fn env_file(config: &TicketRunnerConfig) -> String {
         ("GITHUB_APP_SLUG", config.github_app_slug.clone()),
         ("GITHUB_APP_PRIVATE_KEY", config.github_app_private_key.replace('\n', "\\n")),
         ("GITHUB_WEBHOOK_SECRET", config.github_webhook_secret.clone()),
+        ("RESEND_API_KEY", config.resend_api_key.clone()),
+        ("EMAIL_FROM", email_from(config)),
     ];
     for (key, value) in optional {
         if !value.is_empty() {
@@ -522,6 +631,9 @@ pub fn view(
         github_app_slug: config.github_app_slug.clone(),
         has_github_app_private_key: !config.github_app_private_key.is_empty(),
         has_github_webhook_secret: !config.github_webhook_secret.is_empty(),
+        has_resend_api_key: !config.resend_api_key.is_empty(),
+        email_from_name: config.email_from_name.clone(),
+        email_from_address: config.email_from_address.clone(),
         oauth_callback_url: if url.is_empty() {
             String::new()
         } else {
@@ -722,6 +834,106 @@ fn parse_server_updates(printed: &str) -> Result<ServerUpdates, String> {
 }
 
 /// Fails with "port-busy" when something other than an earlier Buho install listens on 80, 443 or 8000.
+/// How many log lines one "load" brings.
+const LOG_PAGE: usize = 200;
+/// Longest log line shown; the rest of it is cut.
+const LOG_LINE_MAX: usize = 4000;
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ServerLogLine {
+    /// Docker's own time for the line, in UTC with nanoseconds.
+    pub time: String,
+    /// web, worker or db.
+    pub source: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerLogs {
+    /// Oldest first.
+    pub lines: Vec<ServerLogLine>,
+    pub has_more: bool,
+}
+
+/// One page of the server's logs. `before` is the time of the oldest line already shown ("" for the newest
+/// page) and `seen` is how many shown lines carry exactly that time, so a page never repeats or loses a line
+/// however many lines the server wrote in between.
+pub fn server_logs(data_dir: &Path, source: &str, before: &str, seen: usize) -> Result<ServerLogs, String> {
+    let config = ensure_config(data_dir)?;
+    let command = logs_command(source, before, seen)?;
+    let printed = Remote::open(data_dir, &config)?.read(&command)?;
+    Ok(parse_logs(&printed, &config, seen))
+}
+
+fn logs_command(source: &str, before: &str, seen: usize) -> Result<String, String> {
+    let services = match source {
+        "all" => "web worker db",
+        "web" | "worker" | "db" => source,
+        _ => return Err("Choose which logs to show.".into()),
+    };
+    // `before` goes into a shell command: only what a timestamp is made of.
+    if before.len() > 40 || !before.chars().all(|c| c.is_ascii_digit() || "-:.TZ".contains(c)) {
+        return Err("That is not a log time.".into());
+    }
+    // One more than a page, to know whether there is more.
+    let wanted = LOG_PAGE + 1 + if before.is_empty() { 0 } else { seen };
+    // Older pages read the whole log on the server and send only the page: `docker logs --tail` counts from the
+    // newest line, before --until is applied.
+    let tail = if before.is_empty() { format!("--tail {wanted} ") } else { String::new() };
+    Ok(format!(
+        "docker ps -q >/dev/null || exit 1; export LC_ALL=C; for s in {services}; do \
+         for id in $(docker ps -aq --filter label=com.docker.compose.project=ticket-runner --filter label=com.docker.compose.service=$s); do \
+         docker logs --timestamps {tail}$id 2>&1 | awk -v s=$s -v t={before} '(t == \"\" || $1 <= t) {{ print s, $0 }}' | tail -n {wanted}; \
+         done; done | sort -s -k2,2 | tail -n {wanted}"
+    ))
+}
+
+fn parse_logs(printed: &str, config: &TicketRunnerConfig, seen: usize) -> ServerLogs {
+    let secrets = log_secrets(config);
+    let mut lines: Vec<ServerLogLine> = printed
+        .split('\n')
+        .filter_map(|line| {
+            let (source, rest) = line.split_once(' ')?;
+            let (time, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            if !matches!(source, "web" | "worker" | "db") || !time.ends_with('Z') || !time.starts_with("20") {
+                return None;
+            }
+            let mut text = text.trim_end_matches('\r').to_string();
+            for secret in &secrets {
+                text = text.replace(secret.as_str(), "[hidden]");
+            }
+            if text.chars().count() > LOG_LINE_MAX {
+                text = text.chars().take(LOG_LINE_MAX).collect::<String>() + "…";
+            }
+            Some(ServerLogLine { time: time.into(), source: source.into(), text })
+        })
+        .collect();
+    lines.truncate(lines.len().saturating_sub(seen));
+    let has_more = lines.len() > LOG_PAGE;
+    lines.drain(..lines.len().saturating_sub(LOG_PAGE));
+    ServerLogs { lines, has_more }
+}
+
+/// The saved secrets, so a log line that prints one does not bring it to the page.
+fn log_secrets(config: &TicketRunnerConfig) -> Vec<String> {
+    [
+        &config.postgres_password,
+        &config.secret_key,
+        &config.admin_password,
+        &config.github_client_secret,
+        &config.github_app_private_key,
+        &config.github_webhook_secret,
+        &config.resend_api_key,
+    ]
+    .iter()
+    .flat_map(|value| value.lines())
+    .map(str::trim)
+    .filter(|line| line.len() >= 8 && !line.starts_with("-----"))
+    .map(String::from)
+    .collect()
+}
+
 const PORT_CHECK: &str = "if [ ! -f /opt/ticket-runner/.env ] && ss -ltnH 2>/dev/null | awk '{print $4}' | grep -Eq '[:.](80|443|8000)$'; then echo port-busy; exit 1; fi";
 
 /// Makes the SSH key, registers it with DigitalOcean and creates the droplet, as far as each is not done yet.
@@ -1031,6 +1243,39 @@ mod tests {
     }
 
     #[test]
+    fn log_pages_do_not_repeat_or_lose_lines() {
+        let line = |n: usize| format!("web 2026-12-24T10:00:00.{:09}Z line {n}\n", n / 2);
+        let newest: String = (100..301).map(line).collect();
+        let page = parse_logs(&newest, &installed(), 0);
+        assert!(page.has_more && page.lines.len() == 200);
+        assert_eq!(page.lines[0].text, "line 101");
+        // Line 100 has the same time as line 101, which is already shown.
+        let older: String = (0..102).map(line).collect();
+        let page = parse_logs(&older, &installed(), 1);
+        assert!(!page.has_more);
+        assert_eq!((page.lines.len(), page.lines[100].text.as_str()), (101, "line 100"));
+        assert!(parse_logs("", &installed(), 0).lines.is_empty());
+    }
+
+    #[test]
+    fn logs_hide_saved_secrets() {
+        let mut config = installed();
+        config.postgres_password = "long-db-password".into();
+        let page = parse_logs("db 2026-12-24T10:00:00.1Z url=x:long-db-password@db\nnoise\n", &config, 0);
+        assert_eq!(page.lines.len(), 1);
+        assert_eq!(page.lines[0].text, "url=x:[hidden]@db");
+    }
+
+    #[test]
+    fn the_logs_command_takes_only_known_values() {
+        assert!(logs_command("web; reboot", "", 0).is_err());
+        assert!(logs_command("web", "2026$(reboot)", 0).is_err());
+        assert!(logs_command("all", "", 0).unwrap().contains("--tail 201 "));
+        let older = logs_command("db", "2026-12-24T10:00:00.000000001Z", 3).unwrap();
+        assert!(older.contains("tail -n 204") && !older.contains("--tail"));
+    }
+
+    #[test]
     fn env_file_uses_the_ip_until_https_is_ready() {
         let env = env_file(&installed());
         assert!(env.contains("PUBLIC_URL='http://203.0.113.20:8000'\n"));
@@ -1296,6 +1541,77 @@ mod tests {
         config.installed = false;
         config.github_app_id = "123".into();
         assert!(!settings_pending(&config), "nothing to apply before the first install");
+    }
+
+    #[test]
+    fn email_settings_reach_the_server_only_when_set() {
+        let dir = temp_dir("email");
+        let before = settings_fingerprint(&installed());
+        assert!(!env_file(&installed()).contains("RESEND") && !env_file(&installed()).contains("EMAIL_FROM"));
+        let save = |input| save_input(&dir, input);
+        let config = save(TicketRunnerInput {
+            resend_api_key: Some(" re_key$1 ".into()),
+            email_from_address: Some("Notify@Example.com".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let env = env_file(&config);
+        assert!(env.contains("RESEND_API_KEY='re_key$1'\nEMAIL_FROM='Ticket Runner <notify@example.com>'\n"), "{env}");
+        assert!(!serde_json::to_string(&view(&config, false, "", false)).unwrap().contains("re_key"));
+        let named = save(TicketRunnerInput { email_from_name: Some("My Board".into()), ..Default::default() }).unwrap();
+        assert!(env_file(&named).contains("EMAIL_FROM='My Board <notify@example.com>'\n"));
+
+        for bad in [
+            TicketRunnerInput { resend_api_key: Some("sk_other".into()), ..Default::default() },
+            TicketRunnerInput { email_from_address: Some("not-an-address".into()), ..Default::default() },
+            TicketRunnerInput { email_from_address: Some("a'b@example.com".into()), ..Default::default() },
+            TicketRunnerInput { email_from_name: Some("Me <x@y.z>".into()), ..Default::default() },
+            TicketRunnerInput { email_from_name: Some("it's\nme".into()), ..Default::default() },
+        ] {
+            assert!(save(bad).is_err());
+        }
+
+        let mut server = installed();
+        server.applied_settings = before.clone();
+        assert!(!settings_pending(&server), "no email: same as before this setting existed");
+        server.resend_api_key = "re_a".into();
+        assert!(settings_pending(&server));
+        server.resend_api_key.clear();
+        assert_eq!(settings_fingerprint(&server), before);
+    }
+
+    #[test]
+    fn a_test_email_says_why_it_failed() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/emails", server.server_addr());
+        let answers = [
+            (200, r#"{"id":"1"}"#),
+            (401, r#"{"message":"API key is invalid"}"#),
+            (403, r#"{"message":"The example.com domain is not verified."}"#),
+        ];
+        let seen = std::thread::spawn(move || {
+            answers.map(|(code, answer)| {
+                let mut request = server.recv().unwrap();
+                let mut body = String::new();
+                request.as_reader().read_to_string(&mut body).unwrap();
+                let auth = request.headers().iter().find(|h| h.field.equiv("Authorization")).unwrap().value.to_string();
+                request.respond(tiny_http::Response::from_string(answer).with_status_code(code)).unwrap();
+                (auth, serde_json::from_str::<Value>(&body).unwrap())
+            })
+        });
+        let mut config = installed();
+        assert!(send_email(&url, &config, "me@example.com").unwrap_err().contains("Save the Resend API key"));
+        config.resend_api_key = "re_a".into();
+        assert!(send_email(&url, &config, "nobody").is_err());
+        send_email(&url, &config, "me@example.com").unwrap();
+        config.email_from_address = "notify@example.com".into();
+        assert!(send_email(&url, &config, "me@example.com").unwrap_err().contains("does not accept this API key"));
+        assert!(send_email(&url, &config, "me@example.com").unwrap_err().contains("domain is not verified"));
+        let seen = seen.join().unwrap();
+        assert_eq!(seen[0].0, "Bearer re_a");
+        assert_eq!(seen[0].1["from"], TEST_SENDER);
+        assert_eq!(seen[1].1["from"], "Ticket Runner <notify@example.com>");
+        assert_eq!(seen[1].1["to"], json!(["me@example.com"]));
     }
 
     #[test]

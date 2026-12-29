@@ -1,28 +1,14 @@
-mod agent_context;
 mod app_file;
 mod app_mcp;
 mod app_runs;
+mod app_settings;
 mod app_update;
 mod apps;
-mod browser;
 mod catalog;
-mod chats;
-mod control;
 mod deploy;
-mod engine;
-mod harness;
-mod host;
-mod http_gate;
 mod journal;
-mod llm_key;
-mod permissions;
 mod remote_run;
-mod sandbox;
-mod server;
 mod server_link;
-mod settings;
-mod tabs;
-mod terminal;
 mod ticket_runner;
 mod vault;
 
@@ -31,28 +17,15 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use control::{BridgeTarget, public_app_url, remembered_app_url, serve_control};
-use host::HostExecutor;
-use serde::Serialize;
-use serde_json::Value;
-use server::{ServerHandle, Session, serve_local};
-use settings::{
-    APP_NAME, AppView, LoadedUi, empty_view, load_ui, prepare_ui_dir, remember_ui_path,
-    remembered_ui_path, save_values, view,
-};
 use tauri::menu::{Menu, PredefinedMenuItem, Submenu};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
-use terminal::{TerminalHost, TerminalInfo, agent_env};
+use tauri::{AppHandle, Emitter, Manager};
 
 use deploy::{DeploymentInput, DeploymentView};
 
+const APP_NAME: &str = "Buho";
+
 struct Shell {
-    shared: Arc<Mutex<Session>>,
-    server: ServerHandle,
     data_dir: PathBuf,
-    app_url: Mutex<String>,
-    mcp_url: Mutex<String>,
-    mcp_token: Mutex<String>,
     deploy_status: Arc<Mutex<String>>,
     deploy_running: Arc<AtomicBool>,
     backup_running: AtomicBool,
@@ -60,60 +33,13 @@ struct Shell {
     ticket_runner_running: Arc<AtomicBool>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ShellState {
-    #[serde(flatten)]
-    view: AppView,
-    server_url: String,
-    data_dir: String,
-    app_url: String,
-    mcp_url: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SaveOutcome {
-    state: ShellState,
-    field_errors: std::collections::BTreeMap<String, String>,
-    message: String,
-}
-
-fn requested_ui() -> Option<(PathBuf, String)> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--ui" {
-            return args
-                .next()
-                .map(|path| (PathBuf::from(path), "argument".into()));
-        }
-        if let Some(path) = arg.strip_prefix("--ui=") {
-            return Some((PathBuf::from(path), "argument".into()));
-        }
-    }
-    std::env::var_os("APP_SHELL_UI").map(|path| (PathBuf::from(path), "environment".into()))
-}
-
 impl Shell {
-    fn start(data_dir: PathBuf, requested: Option<(PathBuf, String)>) -> Result<Shell, String> {
+    fn start(data_dir: PathBuf) -> Result<Shell, String> {
         std::fs::create_dir_all(&data_dir)
             .map_err(|err| format!("Could not create the app data folder: {err}"))?;
         deploy::ensure_config(&data_dir)?;
-        let (ui_dir, ui_source, loaded, status) = select_ui(&data_dir, requested)?;
-        let shared = Arc::new(Mutex::new(Session {
-            ui_dir,
-            ui_source,
-            loaded,
-            status,
-        }));
-        let server = serve_local(Arc::clone(&shared))?;
         Ok(Shell {
-            shared,
-            server,
-            app_url: Mutex::new(remembered_app_url(&data_dir).unwrap_or_default()),
             data_dir,
-            mcp_url: Mutex::new(String::new()),
-            mcp_token: Mutex::new(String::new()),
             deploy_status: Arc::new(Mutex::new(String::new())),
             deploy_running: Arc::new(AtomicBool::new(false)),
             backup_running: AtomicBool::new(false),
@@ -134,10 +60,6 @@ impl Shell {
             &status,
             self.deploy_running.load(Ordering::SeqCst),
         ))
-    }
-
-    pub(crate) fn data_dir(&self) -> &Path {
-        &self.data_dir
     }
 
     pub(crate) fn catalog(&self) -> Result<catalog::CatalogView, String> {
@@ -168,205 +90,6 @@ impl Shell {
             self.ticket_runner_running.load(Ordering::SeqCst),
         ))
     }
-
-    fn session_state(&self, session: &Session) -> ShellState {
-        let mut state = state_from(session, &self.server.url, &self.data_dir);
-        state.app_url = self
-            .app_url
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        state.mcp_url = self
-            .mcp_url
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        state
-    }
-
-    fn set_mcp_url(&self, url: String) {
-        *self
-            .mcp_url
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = url;
-    }
-
-    fn set_mcp_token(&self, token: String) {
-        *self
-            .mcp_token
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = token;
-    }
-
-    fn app_url(&self) -> String {
-        self.app_url
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    fn remember_opened_url(&self, url: &str) -> Result<(), String> {
-        control::remember_app_url(&self.data_dir, url)?;
-        *self
-            .app_url
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = url.to_string();
-        Ok(())
-    }
-
-    fn snapshot(&self) -> ShellState {
-        let session = self
-            .shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.session_state(&session)
-    }
-
-    fn set_ui_path(&self, path: PathBuf) -> Result<ShellState, String> {
-        let (ui_dir, loaded) = try_load(&self.data_dir, &path)?;
-        remember_ui_path(&self.data_dir, &ui_dir)?;
-        let mut session = self
-            .shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        session.ui_dir = Some(ui_dir);
-        session.ui_source = "saved".into();
-        session.loaded = Some(loaded);
-        session.status.clear();
-        Ok(self.session_state(&session))
-    }
-
-    fn save(&self, values: Value) -> SaveOutcome {
-        let mut session = self
-            .shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let saved = match session.loaded.as_mut() {
-            Some(loaded) => save_values(&self.data_dir, loaded, &values),
-            None => Err(std::collections::BTreeMap::from([(
-                String::new(),
-                "Choose a web app bundle first.".into(),
-            )])),
-        };
-        match saved {
-            Ok(()) => SaveOutcome {
-                state: self.session_state(&session),
-                field_errors: std::collections::BTreeMap::new(),
-                message: String::new(),
-            },
-            Err(errors) => {
-                let message = errors.get("").cloned().unwrap_or_default();
-                let field_errors = errors
-                    .into_iter()
-                    .filter(|(key, _)| !key.is_empty())
-                    .collect();
-                SaveOutcome {
-                    state: self.session_state(&session),
-                    field_errors,
-                    message,
-                }
-            }
-        }
-    }
-}
-
-fn state_from(session: &Session, server_url: &str, data_dir: &Path) -> ShellState {
-    let view = match (session.ui_dir.as_ref(), session.loaded.as_ref()) {
-        (Some(ui_dir), Some(loaded)) => view(ui_dir, &session.ui_source, loaded, &session.status),
-        _ => empty_view(&session.status),
-    };
-    ShellState {
-        view,
-        server_url: server_url.into(),
-        data_dir: data_dir.display().to_string(),
-        app_url: String::new(),
-        mcp_url: String::new(),
-    }
-}
-
-fn select_ui(
-    data_dir: &Path,
-    requested: Option<(PathBuf, String)>,
-) -> Result<(Option<PathBuf>, String, Option<LoadedUi>, String), String> {
-    let mut errors = Vec::new();
-    if let Some((path, source)) = requested {
-        match try_load(data_dir, &path) {
-            Ok((ui_dir, loaded)) => {
-                let _ = remember_ui_path(data_dir, &ui_dir);
-                return Ok((Some(ui_dir), source, Some(loaded), String::new()));
-            }
-            Err(err) => errors.push(err),
-        }
-    }
-    if let Some(path) = remembered_ui_path(data_dir) {
-        match try_load(data_dir, &path) {
-            Ok((ui_dir, loaded)) => {
-                return Ok((Some(ui_dir), "saved".into(), Some(loaded), String::new()));
-            }
-            Err(err) => errors.push(format!("Saved web app bundle: {err}")),
-        }
-    }
-    Ok((None, "none".into(), None, errors.join(" ")))
-}
-
-fn try_load(data_dir: &Path, path: &Path) -> Result<(PathBuf, LoadedUi), String> {
-    let ui_dir = prepare_ui_dir(path)?;
-    let loaded = load_ui(data_dir, &ui_dir)?;
-    Ok((ui_dir, loaded))
-}
-
-pub(crate) fn fourss_endpoints(app: &AppHandle) -> Option<(String, Option<String>)> {
-    let shell = app.try_state::<Shell>()?;
-    let config = deploy::load_config(shell.data_dir())?;
-    let view = deploy::view(config, "", false);
-    let instance = catalog::from_deployment(&view)
-        .instances
-        .into_iter()
-        .next()?;
-    let app_url = instance
-        .app_url
-        .filter(|value| !value.trim().is_empty())?;
-    let api_url = instance.api_url.filter(|value| !value.trim().is_empty());
-    Some((app_url, api_url))
-}
-
-fn agent_environment(shell: &Shell) -> Vec<(String, String)> {
-    let mut env = {
-        let session = shell
-            .shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        session
-            .loaded
-            .as_ref()
-            .map(|loaded| agent_env(&loaded.stored))
-            .unwrap_or_else(|| agent_env(&serde_json::Map::new()))
-    };
-    let app_url = shell.app_url();
-    let mcp_url = shell
-        .mcp_url
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    if !app_url.is_empty() {
-        env.push(("APP_URL".into(), app_url));
-    }
-    let mcp_token = shell
-        .mcp_token
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    if !mcp_url.is_empty() {
-        let authed = if mcp_token.is_empty() {
-            mcp_url
-        } else {
-            format!("{mcp_url}?token={mcp_token}")
-        };
-        let tools = authed.replacen("/mcp?", "/tools.json?", 1);
-        env.push(("APP_MCP_URL".into(), authed));
-        env.push(("APP_TOOLS_URL".into(), tools));
-    }
-    env
 }
 
 fn install_menu(app: &AppHandle) -> tauri::Result<()> {
@@ -386,11 +109,6 @@ fn install_menu(app: &AppHandle) -> tauri::Result<()> {
     )?;
     app.set_menu(Menu::with_items(app, &[&edit_menu])?)?;
     Ok(())
-}
-
-#[tauri::command]
-fn shell_state(shell: tauri::State<Shell>) -> ShellState {
-    shell.snapshot()
 }
 
 #[tauri::command]
@@ -559,6 +277,29 @@ fn set_ticket_runner_auto_update(
     )
 }
 
+#[tauri::command(async)]
+fn ticket_runner_logs(
+    shell: tauri::State<Shell>,
+    source: String,
+    before: String,
+    seen: usize,
+) -> Result<ticket_runner::ServerLogs, String> {
+    if shell.ticket_runner_running.load(Ordering::SeqCst) {
+        return Err("Buho is working on the server. Try again when it is done.".into());
+    }
+    journal::logged(
+        "ticket runner logs",
+        ticket_runner::server_logs(&shell.data_dir, &source, &before, seen),
+    )
+    .map_err(|err| format!("Buho could not read the logs. {err}"))
+}
+
+/// Async: it waits for Resend's answer.
+#[tauri::command(async)]
+fn send_ticket_runner_test_email(shell: tauri::State<Shell>, to: String) -> Result<(), String> {
+    journal::logged_plain("ticket runner test email", ticket_runner::send_test_email(&shell.data_dir, &to))
+}
+
 /// Async so the port checks (up to ten seconds when a firewall drops them) never block the window.
 #[tauri::command(async)]
 fn check_ticket_runner_domain(
@@ -640,31 +381,6 @@ fn droplet_regions(shell: tauri::State<Shell>) -> Result<Vec<deploy::RegionChoic
     journal::logged_plain("places", deploy::list_regions(&config.digital_ocean_token))
 }
 
-#[tauri::command]
-fn open_in_app(shell: State<'_, Shell>, url: String) -> Result<(), String> {
-    let url = journal::logged("open page", public_app_url(&url))?;
-    journal::logged("open page", shell.remember_opened_url(&url))?;
-    journal::logged("open page", open_in_browser(&url))
-}
-
-#[tauri::command]
-fn set_preview_terminal(
-    app: AppHandle,
-    height: f64,
-    dragging: bool,
-    snap: bool,
-) -> Result<browser::DockView, String> {
-    journal::logged(
-        "terminal",
-        browser::set_height(&app, height, dragging, snap),
-    )
-}
-
-#[tauri::command]
-fn toggle_preview_terminal(app: AppHandle) -> Result<browser::DockView, String> {
-    journal::logged("terminal", browser::toggle(&app))
-}
-
 fn external_page_allowed(url: &str) -> bool {
     url == deploy::TOKEN_URL
         || url == deploy::RESEND_URL
@@ -674,6 +390,24 @@ fn external_page_allowed(url: &str) -> bool {
         || url == app_update::SITE_URL
         || url == ticket_runner::GITHUB_OAUTH_NEW_URL
         || url == ticket_runner::GITHUB_APP_NEW_URL
+        || url == ticket_runner::RESEND_DOMAINS_URL
+}
+
+/// Opens a page of the deployed app in the person's own browser.
+#[tauri::command]
+fn open_page(url: String) -> Result<(), String> {
+    journal::logged("open page", web_address(&url).and_then(|url| open_in_browser(&url)))
+}
+
+fn web_address(value: &str) -> Result<String, String> {
+    let url = url::Url::parse(value.trim()).map_err(|_| "Enter a full address, like https://app.example.com.".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("The address must start with http:// or https://.".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Remove the user name and password from the address.".into());
+    }
+    Ok(url.to_string())
 }
 
 /// Opens the deployed ticket runner in the system browser. The address comes from the saved settings, not the
@@ -864,29 +598,6 @@ fn start_https(app: AppHandle, shell: tauri::State<Shell>) -> Result<DeploymentV
 }
 
 #[tauri::command]
-fn set_ui_path(
-    shell: tauri::State<Shell>,
-    window: WebviewWindow,
-    path: String,
-) -> Result<ShellState, String> {
-    let state = journal::logged("web app folder", shell.set_ui_path(PathBuf::from(path)))?;
-    let _ = window.set_title(APP_NAME);
-    Ok(state)
-}
-
-#[tauri::command]
-fn save_config(shell: tauri::State<Shell>, values: Value) -> SaveOutcome {
-    let outcome = shell.save(values);
-    if !outcome.message.is_empty() {
-        journal::write("save settings", &outcome.message);
-    }
-    for (field, err) in &outcome.field_errors {
-        journal::write("save settings", &format!("{field}: {err}"));
-    }
-    outcome
-}
-
-#[tauri::command]
 fn export_configuration(shell: tauri::State<Shell>, destination: String) -> Result<(), String> {
     journal::logged(
         "save a copy",
@@ -921,27 +632,6 @@ fn download_backup(shell: tauri::State<Shell>, destination: String) -> Result<()
             Err(deploy::shown_backup_error(err))
         }
     }
-}
-
-#[tauri::command]
-fn save_llm_key(app: AppHandle, shell: tauri::State<Shell>, key: String) -> Result<(), String> {
-    llm_key::save(shell.data_dir(), &key)?;
-    apply_llm_key(&app);
-    Ok(())
-}
-
-#[tauri::command]
-fn clear_llm_key(app: AppHandle, shell: tauri::State<Shell>) -> Result<(), String> {
-    llm_key::clear(shell.data_dir())?;
-    apply_llm_key(&app);
-    Ok(())
-}
-
-fn apply_llm_key(app: &AppHandle) {
-    if let Some(harness) = app.try_state::<Arc<harness::Harness>>() {
-        harness.set_key(&llm_key::key());
-    }
-    tabs::publish_state(app);
 }
 
 #[tauri::command]
@@ -1036,6 +726,45 @@ fn disconnect_app_server(apps: tauri::State<Arc<apps::Apps>>, id: String) -> Res
     journal::logged("disconnect app server", apps.disconnect(&id))
 }
 
+#[tauri::command(async)]
+fn set_app_variable(
+    apps: tauri::State<Arc<apps::Apps>>,
+    id: String,
+    name: String,
+    value: String,
+    secret: bool,
+) -> Result<apps::AppView, String> {
+    journal::logged("save app variable", apps.set_variable(&id, &name, &value, secret))
+}
+
+#[tauri::command(async)]
+fn remove_app_variable(
+    apps: tauri::State<Arc<apps::Apps>>,
+    id: String,
+    name: String,
+) -> Result<apps::AppView, String> {
+    journal::logged("remove app variable", apps.remove_variable(&id, &name))
+}
+
+#[tauri::command(async)]
+fn preview_app_update(
+    apps: tauri::State<Arc<apps::Apps>>,
+    id: String,
+    path: String,
+) -> Result<app_settings::Update, String> {
+    journal::logged("read app update", apps.preview_update(&id, Path::new(&path)))
+}
+
+#[tauri::command(async)]
+fn update_app_files(
+    apps: tauri::State<Arc<apps::Apps>>,
+    id: String,
+    path: String,
+    digest: String,
+) -> Result<apps::AppView, String> {
+    journal::logged("update app files", apps.update_files(&id, Path::new(&path), &digest))
+}
+
 /// The person's yes to the script with this hash. Only the window can call this: agents have app_mcp.rs.
 #[tauri::command(async)]
 fn start_app_step(
@@ -1103,77 +832,25 @@ fn open_app_link(apps: tauri::State<Arc<apps::Apps>>, id: String, step: String, 
     journal::logged("open page", apps.link(&id, &step, index).and_then(|url| open_in_browser(&url)))
 }
 
-#[tauri::command]
-fn terminal_start(
-    app: AppHandle,
-    host: State<TerminalHost>,
-    shell: State<Shell>,
-    rows: u16,
-    cols: u16,
-) -> Result<TerminalInfo, String> {
-    journal::logged(
-        "terminal",
-        host.start(app, rows, cols, agent_environment(&shell)),
-    )
-}
-
-#[tauri::command]
-fn terminal_write(host: State<TerminalHost>, data: String) -> Result<(), String> {
-    journal::logged("terminal", host.write(&data))
-}
-
-#[tauri::command]
-fn terminal_resize(host: State<TerminalHost>, rows: u16, cols: u16) -> Result<(), String> {
-    journal::logged("terminal", host.resize(rows, cols))
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let bridge = Arc::new(BridgeTarget {
-        setup_url: Mutex::new(String::new()),
-        script: Mutex::new(String::new()),
-    });
-    let bridge_for_setup = Arc::clone(&bridge);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(control::bridge_plugin(bridge))
-        .setup(move |app| {
+        .setup(|app| {
             let window = app
                 .get_webview_window("main")
                 .ok_or_else(|| std::io::Error::other("The main window is missing."))?;
-            let setup_url = window.url().map_err(std::io::Error::other)?.to_string();
             let data_dir = app.path().app_data_dir().map_err(std::io::Error::other)?;
             journal::install(&data_dir);
-            llm_key::install(&data_dir);
-            let shell = Shell::start(data_dir.clone(), requested_ui()).map_err(|err| {
+            let shell = Shell::start(data_dir.clone()).map_err(|err| {
                 journal::write("start", &err);
                 std::io::Error::new(std::io::ErrorKind::Other, err)
             })?;
-            let control = serve_control(Arc::new(HostExecutor::new(app.handle().clone())))
-                .map_err(|err| {
-                    journal::write("start", &err);
-                    std::io::Error::new(std::io::ErrorKind::Other, err)
-                })?;
-            shell.set_mcp_url(control.mcp_url.clone());
-            shell.set_mcp_token(control.token.clone());
-            *bridge_for_setup
-                .setup_url
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = setup_url;
-            *bridge_for_setup
-                .script
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                control::bridge_script().to_string();
             let _ = window.set_title(APP_NAME);
             install_menu(app.handle()).map_err(|err| {
                 journal::write("start", &err.to_string());
                 std::io::Error::other(err.to_string())
             })?;
-            let workspace = Arc::new(tabs::Workspace::new());
-            let gate = permissions::PermissionGate::new();
-            let harness = harness::Harness::spawn(app.handle().clone());
-            app.manage(control);
             app.manage(shell);
             let (changed, asked) = (app.handle().clone(), app.handle().clone());
             let apps = Arc::new(apps::Apps::new(
@@ -1191,23 +868,9 @@ pub fn run() {
             apps.resume();
             app.manage(app_mcp::AgentServer::start(&data_dir, Arc::clone(&apps)));
             app.manage(apps);
-            app.manage(workspace);
-            app.manage(gate);
-            app.manage(harness);
-            app.manage(TerminalHost::new(data_dir));
-            app.manage(browser::PreviewDock::new());
-            tabs::start_offer_poll(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            shell_state,
-            set_ui_path,
-            save_config,
-            terminal_start,
-            terminal_write,
-            terminal_resize,
-            set_preview_terminal,
-            toggle_preview_terminal,
             deployment_state,
             available_versions,
             app_update,
@@ -1221,7 +884,7 @@ pub fn run() {
             check_token,
             droplet_regions,
             open_external,
-            open_in_app,
+            open_page,
             start_deploy,
             delete_droplet,
             forget_resource,
@@ -1240,6 +903,10 @@ pub fn run() {
             connect_app_server,
             check_app_server,
             disconnect_app_server,
+            set_app_variable,
+            remove_app_variable,
+            preview_app_update,
+            update_app_files,
             start_app_step,
             decline_app_step,
             stop_app_step,
@@ -1252,7 +919,9 @@ pub fn run() {
             save_ticket_runner,
             save_ticket_runner_domain,
             check_ticket_runner_domain,
+            send_ticket_runner_test_email,
             ticket_runner_updates,
+            ticket_runner_logs,
             set_ticket_runner_auto_update,
             delete_ticket_runner_server,
             start_ticket_runner_deploy,
@@ -1260,29 +929,6 @@ pub fn run() {
             open_ticket_runner,
             save_ticket_runner_host,
             save_ticket_runner_server,
-            tabs::workspace_state,
-            tabs::workspace_new_tab,
-            tabs::workspace_open_tab,
-            tabs::workspace_open_instance,
-            tabs::workspace_show,
-            tabs::workspace_focus_tab,
-            tabs::workspace_close_tab,
-            tabs::workspace_set_page_covered,
-            tabs::workspace_set_bounds,
-            tabs::workspace_navigate,
-            tabs::workspace_history,
-            tabs::workspace_new_agent,
-            tabs::workspace_close_agent,
-            tabs::workspace_open_chat,
-            tabs::workspace_focus_agent,
-            tabs::workspace_hide,
-            chats::agent_history,
-            chats::agent_transcript,
-            harness::agent_send,
-            harness::agent_stop,
-            save_llm_key,
-            clear_llm_key,
-            permissions::gate_reply
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1298,30 +944,6 @@ impl Drop for ResetFlag<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::select_ui;
-
-    fn labels_of<'a>(value: &'a serde_json::Value, key: &str) -> Vec<&'a str> {
-        value[key]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|label| label.as_str())
-            .collect()
-    }
-
-    #[test]
-    fn first_launch_asks_for_a_bundle() {
-        let dir = std::env::temp_dir().join(format!("app-shell-first-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (ui_dir, source, loaded, status) = select_ui(&dir, None).unwrap();
-        assert!(ui_dir.is_none());
-        assert!(loaded.is_none());
-        assert_eq!(source, "none");
-        assert!(status.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn the_download_page_can_be_opened_and_other_pages_cannot() {
         assert!(super::external_page_allowed(
@@ -1339,20 +961,18 @@ mod tests {
     }
 
     #[test]
-    fn the_opened_page_is_not_granted_shell_commands() {
+    fn only_web_addresses_are_opened() {
+        assert_eq!(super::web_address(" https://example.com/a ").unwrap(), "https://example.com/a");
+        for bad in ["", "example.com", "file:///etc/passwd", "javascript:alert(1)", "https://me:pw@example.com"] {
+            assert!(super::web_address(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_main_window_may_call_buho() {
         let text = include_str!("../capabilities/default.json");
         let value: serde_json::Value = serde_json::from_str(text).unwrap();
-        let windows = labels_of(&value, "windows");
-        assert!(windows.contains(&"main"));
-        assert!(!windows.contains(&crate::control::PAGE_WEBVIEW));
-        assert!(!windows.contains(&crate::browser::PREVIEW_WINDOW));
-        assert!(!windows.contains(&crate::terminal::TERMINAL_WEBVIEW));
-        assert!(!windows.contains(&"*"));
-        let webviews = labels_of(&value, "webviews");
-        assert!(webviews.contains(&crate::terminal::TERMINAL_WEBVIEW));
-        assert!(!webviews.contains(&crate::control::PAGE_WEBVIEW));
-        assert!(!webviews.contains(&"*"));
-        assert!(!windows.iter().any(|label| label.starts_with("page-")));
-        assert!(!webviews.iter().any(|label| label.starts_with("page-")));
+        assert_eq!(value["windows"], serde_json::json!(["main"]));
+        assert!(value.get("webviews").is_none());
     }
 }

@@ -45,6 +45,14 @@ A folder named `buho/` with `buho.json` and the files it lists. Unknown fields a
 | `steps` | Setup, in order |
 | `actions` | Things to do later: apply settings, update, back up, restore |
 
+### Variables of your own
+
+Under **Variables** you add environment variables that the project's file does not set, plain or secret. Buho writes them
+to `.env` after the project's own. Names the file sets, `BUHO_*`, and names that change how a script itself runs (`PATH`,
+`LD_*`) are refused. When a newer file asks for one of yours in a form, your value
+becomes the answer; when it sets the value itself, the file wins and Buho says so. A compose file has to pass them
+on with `env_file: .env`.
+
 ### Placeholders
 
 `{{input.x}}`, `{{generated.x}}`, `{{url.x}}`, `{{server.ip}}` and `{{version.x}}`. They work in `env`, in an address's
@@ -155,8 +163,9 @@ after the backup. An action that `produces` a file can be downloaded, which repl
 
 Unattended updates, as ticket runner has, are not in the first version: they must run on the server while Buho is closed.
 
-When a project changes its file, choose **Update app file**. Buho lists what changed. Only changed steps need a new
-script or a new answer; removed inputs are deleted after you confirm.
+When a project changes its file, load the folder again under **Project file**. Buho lists what changed and keeps the
+server, the generated passwords and every answer that still fits. Only changed steps are open again, answers to removed
+questions are deleted, and every script needs a new approval.
 
 ## The skill
 
