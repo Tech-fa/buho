@@ -1,6 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
-import { openFourssWorkspace } from "../chrome/shell";
 import { FOURSS_INSTANCE_ID } from "../contracts/catalog";
 import { logError } from "../log";
 import { mountSections, setSectionState, type SectionState } from "./sections";
@@ -655,8 +654,7 @@ async function openPage(raw: string): Promise<void> {
   }
   setPageError("");
   try {
-    openFourssWorkspace();
-    await invoke("workspace_open_tab", { url: address });
+    await invoke("open_page", { url: address });
     pageUrl.value = address;
   } catch (error) {
     logError("open page", error);

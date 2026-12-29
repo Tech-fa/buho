@@ -347,8 +347,7 @@ select:focus-visible {
   height: 1rem;
 }
 
-.error,
-.field-error {
+.error {
   min-height: 1.2rem;
   margin: 0.45rem 0 0;
   color: var(--color-error);
@@ -370,7 +369,6 @@ footer {
   margin-top: 1rem;
 }
 
-#cli,
 .remove {
   margin-top: 0.75rem;
 }
@@ -379,10 +377,6 @@ footer {
   margin: 0.75rem 0 0;
   font-size: 0.85rem;
   color: var(--color-base-500);
-}
-
-#add-row {
-  margin-bottom: 0.75rem;
 }
 
 .checklist {
@@ -593,4 +587,69 @@ footer {
   .step-note {
     display: none;
   }
+}
+
+/* Pages of added apps: scripts and their output. */
+.app-output {
+  max-height: 24rem;
+  margin: 0.5rem 0 0.75rem;
+  padding: 0.75rem 0.9rem;
+  overflow: auto;
+  border: 1px solid var(--color-base-200);
+  border-radius: 0.5rem;
+  background: var(--color-base-100);
+  font: 0.82rem/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.server-logs {
+  max-height: 60vh;
+}
+
+.server-logs .log-from {
+  color: var(--color-base-content);
+  opacity: 0.6;
+}
+
+.diff-added {
+  background: #dcfce7;
+}
+
+.diff-removed {
+  background: #fee2e2;
+}
+
+.app-checks {
+  margin: 0.5rem 0;
+  padding: 0;
+  list-style: none;
+  font-weight: 600;
+}
+
+.app-checks:empty {
+  display: none;
+}
+
+.app-checks .check-failed {
+  color: var(--color-error);
+}
+
+.app-status {
+  font-weight: 700;
+}
+
+.app-last {
+  margin-top: 1rem;
+}
+
+.app-password {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+}
+
+.app-row-actions {
+  margin-top: 0;
+  justify-content: flex-end;
 }

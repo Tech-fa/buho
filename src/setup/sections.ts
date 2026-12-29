@@ -5,6 +5,7 @@
 //
 // data-state: done | todo | optional | info (no mark). A panel showing an error turns "problem".
 // data-locked="…": a hidden panel stays listed, greyed, with this text, instead of disappearing.
+// data-stay: finishing this step does not move on, because there is more to do on it (a test email).
 // data-nav-title="…": a shorter name for the sidebar than the panel's h2.
 
 export type SectionState = "done" | "todo" | "optional" | "info";
@@ -130,7 +131,7 @@ export function mountSections(view: HTMLElement): void {
       step.mark.textContent = locked ? "" : (MARKS[step.state] ?? "");
       step.note.textContent = locked ? (step.panel.dataset.locked ?? "") : (NOTES[step.state] ?? "");
       // Finishing the step on screen moves on to the next one that still needs something.
-      if (step === selected && before && before !== "done" && step.state === "done") {
+      if (step === selected && before && before !== "done" && step.state === "done" && step.panel.dataset.stay === undefined) {
         const next = firstOpen(steps.indexOf(step) + 1);
         if (next) {
           select(next, true);

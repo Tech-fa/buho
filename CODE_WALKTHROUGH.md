@@ -1,14 +1,12 @@
 # Desktop shell walkthrough
 
-This is the native window that deploys the documents app and then shows it. The page you see is TypeScript. The work that touches disk, SSH, and DigitalOcean is Rust, because a web page cannot do those things.
+This is the native window that deploys apps to a server. The page you see is TypeScript. The work that touches disk, SSH, and DigitalOcean is Rust, because a web page cannot do those things.
 
 ## What happens when you open the app
 
 1. `src-tauri/src/main.rs` starts Tauri, which calls `run()` in `src-tauri/src/lib.rs`.
 2. `lib.rs` creates the app data folder and an empty `deployment.json` if this is the first launch.
-3. It opens two local servers, both on `127.0.0.1` only:
-   - the bundle server (`server.rs`), which can serve a local web build
-   - the agent server (`control.rs`), which lets the agent CLI drive the window
+3. It opens one local server, on `127.0.0.1` only: `app_mcp.rs`, where AI agents ask for work on the apps you added.
 4. The window loads `index.html`. `src/main.ts` starts the two screens and asks Rust for the current state.
 
 ## The window
@@ -17,7 +15,9 @@ This is the native window that deploys the documents app and then shows it. The 
 
 `src/main.ts` does not contain the screens. It calls:
 
-- `src/setup/bundle.ts` for the local bundle, its settings form, and the app URL
+- `src/apps/home.ts` for the list of apps and **Add app**
+- `src/setup/added-app.ts` for an app added from a project's `buho/` folder
+- `src/setup/ticket-runner.ts` for ticket runner
 - `src/setup/deploy.ts` for the DigitalOcean steps
 - `src/setup/types.ts` for the shapes those screens share
 
@@ -29,7 +29,7 @@ This is the native window that deploys the documents app and then shows it. The 
 | Continue after Resend | `save_deployment` | stores the Resend key |
 | Region list | `droplet_regions` | `GET /v2/regions` |
 | Deploy | `start_deploy` | runs `provision` on a background thread |
-| Open the app | `open_public_app` | navigates the window to `http://<droplet ip>` |
+| Open a page | `open_page` | opens the address in your own browser |
 
 The page never receives the DigitalOcean token, the Resend key, the SSH private key, or the database passwords again. Rust answers with `hasDigitalOceanToken` and `hasResendApiKey`. The admin password is the exception: it is shown after deploy so you can log in.
 
@@ -82,18 +82,16 @@ Until that confirmation, the app stays on `http://<ip>` and port 3012, the same 
 
 ## The other Rust files
 
-`settings.rs` is a different config from `deployment.json`. It is the settings of whatever web bundle you point the shell at (`shell.manifest.json` and that app's `config.json`). `server.rs` serves those files to the window and refuses paths that escape the bundle folder.
+`ticket_runner.rs` is the same kind of setup for ticket runner.
 
-`terminal.rs` opens a local terminal for the agent. It receives the app URL and the agent-server URL. It does not receive the DigitalOcean token.
+Apps added from a file use `app_file.rs` (reads and checks `buho.json`), `apps.rs` (answers), `app_settings.rs` (extra variables and newer files), `vault.rs` (encrypted secrets), `server_link.rs` and `remote_run.rs` (SSH and running scripts), `app_runs.rs` (approval, runs and checks) and `app_mcp.rs` (the agents' server). See `docs/deploy-apps/README.md`.
 
-`control.rs` is that agent server. A page load of the opened app injects `bridge.js`, which can list pages, fill fields, and submit forms. The server listens on localhost and rejects a request that does not carry the random `token` query parameter. That token is given only to the agent terminal, as `APP_MCP_URL` and `APP_TOOLS_URL`. The setup page shows the server address without the token.
-
-`capabilities/default.json` grants Tauri commands to the local shell windows. It does not grant them to the droplet's website. Navigating the window to the deployed app does not hand that site the shell's commands.
+`capabilities/default.json` grants Tauri commands to the main window only.
 
 ## What is still true after the review
 
 - `deployment.json` is plaintext on disk. The protection is your user account and the `0600` mode, not encryption.
 - The first SSH connection trusts the host key it sees (`accept-new`), then pins it in the shell's own `known_hosts` file.
-- The agent server can click through the app you have open. Anything that learns the token from the agent terminal can do that too. A random website on the internet cannot, because it does not have the token and the port is not public.
-- The shell window has no content-security policy, because the same window later loads the deployed app.
+- An agent with the token can suggest scripts and read their output. It cannot approve one or read a secret.
+- The window has no content-security policy. It only loads Buho's own page.
 - Until a domain is confirmed, the dashboard and the API are still plain HTTP on the droplet IP.

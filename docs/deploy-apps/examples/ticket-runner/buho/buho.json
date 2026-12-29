@@ -1,0 +1,135 @@
+{
+  "buho": 1,
+  "id": "tickets",
+  "name": "Ticket runner",
+  "summary": "A ticket board that hands work to your team's coding agents.",
+  "server": { "memoryMb": 2048, "diskGb": 25, "ports": [80, 443, 8000] },
+  "files": ["docker-compose.yml"],
+  "addresses": {
+    "web": { "port": 8000, "host": "tickets.{{input.domain}}", "health": "/api/health", "secureStep": "https", "open": true }
+  },
+  "inputs": {
+    "githubClientId": { "label": "Client ID", "type": "text" },
+    "githubClientSecret": { "label": "Client secret", "type": "secret" },
+    "adminLogins": { "label": "Admin GitHub logins", "type": "text", "help": "Separated by commas. These people run the whole server." },
+    "allowedLogins": { "label": "Who can sign in", "type": "text", "help": "GitHub logins, separated by commas. Empty: anyone with a GitHub account." },
+    "githubAppId": { "label": "App ID", "type": "text", "pattern": "^[0-9]+$" },
+    "githubAppSlug": { "label": "App slug", "type": "text" },
+    "githubAppKey": { "label": "Private key (.pem)", "type": "secretFile", "newlines": "escaped" },
+    "webhookSecret": { "label": "Webhook secret", "type": "secret" },
+    "domain": { "label": "Your domain", "type": "domain", "placeholder": "example.com" }
+  },
+  "generated": {
+    "dbPassword": { "length": 32, "keep": "forever", "why": "The database was created with it." },
+    "secretKey": { "length": 48, "keep": "replaceable", "why": "Signs sessions. Replacing it signs everyone out." },
+    "adminPassword": { "length": 20, "keep": "replaceable", "show": "Password for the user name admin" }
+  },
+  "env": {
+    "TICKET_RUNNER_VERSION": "{{version.app}}",
+    "POSTGRES_PASSWORD": "{{generated.dbPassword}}",
+    "SECRET_KEY": "{{generated.secretKey}}",
+    "PUBLIC_URL": "{{url.web}}",
+    "APP_USERNAME": "admin",
+    "APP_PASSWORD": "{{generated.adminPassword}}",
+    "TICKET_RUNNER_BIND": { "value": "8000", "secure": "127.0.0.1:8000" },
+    "TRUSTED_PROXIES": { "value": "", "secure": "127.0.0.1,::1" },
+    "GITHUB_CLIENT_ID": "{{input.githubClientId}}",
+    "GITHUB_CLIENT_SECRET": "{{input.githubClientSecret}}",
+    "ADMIN_GITHUB_LOGINS": "{{input.adminLogins}}",
+    "ALLOWED_GITHUB_LOGINS": "{{input.allowedLogins}}",
+    "GITHUB_APP_ID": "{{input.githubAppId}}",
+    "GITHUB_APP_SLUG": "{{input.githubAppSlug}}",
+    "GITHUB_APP_PRIVATE_KEY": "{{input.githubAppKey}}",
+    "GITHUB_WEBHOOK_SECRET": "{{input.webhookSecret}}"
+  },
+  "versions": { "app": { "image": "techfa22/ticket-runner" } },
+  "steps": [
+    {
+      "id": "install",
+      "title": "Install",
+      "kind": "run",
+      "instructions": "Install Docker and the compose plugin if they are missing (Ubuntu 24.04). In the app folder, pull the images of docker-compose.yml and start it with the .env that Buho wrote. The web service migrates the database on start, so wait until GET http://127.0.0.1:8000/api/health answers 200, for at most 5 minutes. When it does not, print the last 40 log lines of web and exit with an error.",
+      "checks": [{ "type": "http", "address": "web" }]
+    },
+    {
+      "id": "github-sign-in",
+      "title": "Sign in with GitHub",
+      "kind": "form",
+      "optional": true,
+      "after": ["install"],
+      "help": "Lets your team sign in with their GitHub accounts. Create an OAuth app on GitHub with the callback URL below, then copy its client ID and a client secret here.",
+      "links": [{ "label": "Create an OAuth app", "url": "https://github.com/settings/applications/new" }],
+      "copy": [{ "label": "Callback URL", "value": "{{url.web}}/api/auth/github/callback" }],
+      "inputs": ["githubClientId", "githubClientSecret", "adminLogins", "allowedLogins"],
+      "required": ["githubClientId", "githubClientSecret", "adminLogins"],
+      "redoWhen": ["url.web"],
+      "apply": "apply-settings"
+    },
+    {
+      "id": "github-app",
+      "title": "GitHub App",
+      "kind": "form",
+      "optional": true,
+      "after": ["install"],
+      "help": "Lets ticket runner read your repositories. Create a GitHub App with read-only access to contents, pull requests and checks, using the webhook URL below and a webhook secret you make up. Then generate a private key and choose the .pem file here.",
+      "links": [{ "label": "Create a GitHub App", "url": "https://github.com/settings/apps/new" }],
+      "copy": [{ "label": "Webhook URL", "value": "{{url.web}}/api/github/webhook" }],
+      "inputs": ["githubAppId", "githubAppSlug", "githubAppKey", "webhookSecret"],
+      "required": ["githubAppId", "githubAppSlug", "githubAppKey", "webhookSecret"],
+      "redoWhen": ["url.web"],
+      "apply": "apply-settings"
+    },
+    {
+      "id": "domain",
+      "title": "Your domain",
+      "kind": "form",
+      "optional": true,
+      "after": ["install"],
+      "help": "Where you manage your domain, add an A record for the name below that points at your server.",
+      "copy": [{ "label": "Name", "value": "tickets" }, { "label": "Value", "value": "{{server.ip}}" }],
+      "inputs": ["domain"],
+      "required": ["domain"],
+      "checks": [{ "type": "dns", "address": "web" }, { "type": "port", "port": 80 }, { "type": "port", "port": 443 }]
+    },
+    {
+      "id": "https",
+      "title": "Turn on HTTPS",
+      "kind": "run",
+      "optional": true,
+      "after": ["domain"],
+      "instructions": "Put nginx on this server in front of 127.0.0.1:8000 for the host of the web address, with a Let's Encrypt certificate that renews itself. Redirect port 80 to HTTPS. Allow request bodies up to 50 MB and a read timeout of 300 seconds, and pass Host, X-Forwarded-For and X-Forwarded-Proto. Answer nothing for other host names. Restart web and worker so they read the new .env. When anything fails, stop nginx and exit with an error: Buho then puts the previous .env back and runs apply-settings.",
+      "apply": "apply-settings",
+      "checks": [{ "type": "http", "address": "web" }]
+    }
+  ],
+  "actions": [
+    {
+      "id": "apply-settings",
+      "title": "Apply changed settings",
+      "instructions": "Recreate the web and worker containers so they read the .env that Buho wrote. Do not touch the database. Wait until /api/health on 127.0.0.1:8000 answers 200.",
+      "checks": [{ "type": "http", "address": "web" }]
+    },
+    {
+      "id": "backup",
+      "title": "Back up",
+      "instructions": "Write one compressed archive to $BUHO_OUTPUT with a pg_dump of the ticket_runner database (custom format, from the db service) and the files of the data volume. The app keeps running.",
+      "produces": "tar.gz"
+    },
+    {
+      "id": "restore",
+      "title": "Restore a backup",
+      "destructive": true,
+      "instructions": "Stop web and worker, replace the ticket_runner database and the data volume with the archive in $BUHO_INPUT, start them again and wait for /api/health.",
+      "takes": "backup",
+      "checks": [{ "type": "http", "address": "web" }]
+    },
+    {
+      "id": "update",
+      "title": "Update",
+      "backupFirst": true,
+      "undo": "restore",
+      "instructions": "Pull the images for the version in .env and recreate web and worker. Leave the database service alone. The web service migrates the database on start. Wait until /api/health on 127.0.0.1:8000 answers 200, for at most 5 minutes.",
+      "checks": [{ "type": "http", "address": "web" }]
+    }
+  ]
+}

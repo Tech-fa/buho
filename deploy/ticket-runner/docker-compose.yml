@@ -1,6 +1,6 @@
 # ticket-runner as Buho installs it: Postgres in `db`, the web app and the background worker on one image.
 # Buho uploads this file to /opt/ticket-runner/ with a .env beside it (POSTGRES_PASSWORD, SECRET_KEY,
-# PUBLIC_URL, the break-glass login and the optional GitHub settings). Buho pins TICKET_RUNNER_VERSION.
+# PUBLIC_URL, the break-glass login and the optional GitHub and email settings). Buho pins TICKET_RUNNER_VERSION.
 # TICKET_RUNNER_BIND starts as 8000 (open on the server's IP); https.sh sets it to 127.0.0.1:8000 so only
 # nginx reaches the app.
 
